@@ -27,7 +27,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $start -TokenWorks
 
 | 模式 | 判断依据 |
 | --- | --- |
-| `Check` | 检查安装、版本、归档或已有副本，并运行 14 项离线测试。不会请求模型。 |
+| `Check` | 检查安装、版本、归档或已有副本，并运行 17 项离线测试。不会请求模型。 |
 | `List` | 联网完成 ACP 握手和新建会话，打印当前账号的校方模型与默认项。此时还没有验证推理。 |
 | `Test` | 从本次目录选择默认项，显式设定模型后发送一条只要求回复 `OK` 的消息。应看到 `模型回复 OK · end_turn`、`会话已关闭` 且命令正常退出。需要少量学校额度。 |
 
@@ -39,11 +39,13 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $start -TokenWorks
 
 首次运行 `List`、`Test`、`Chat` 或 `Orca` 时，启动器会在独立数据目录创建经过校验的 DSH 本地副本，可能需要几分钟。以后每次运行启动器都会重新校验副本。不要共享、打包或提交副本。
 
-`List`、`Test` 和 `Chat` 使用临时空工作区、临时用户目录和只读模式。子进程保留 `APPDATA`，供官方组件读取已有登录状态。这些模式不挂载 MCP，禁用工具、技能提示、工作目录提示及项目指令。正常退出会清理临时会话。你输入的文字与本次会话的上文会发往学校模型服务，请勿发送密码或敏感材料。
+`List`、`Test` 和 `Chat` 使用临时空工作区、临时用户目录和只读模式。子进程保留 `APPDATA`，供官方组件读取已有登录状态。这些模式不挂载 MCP，禁用工具、技能提示、工作目录提示及项目指令。正常退出会清理临时会话。
+
+文字模式在 DSH 调用模型前再次检查消息来源和内容类型。只允许用户输入的文字和同一校方模型在本次对话中的回复。系统提示、工具声明、工具历史和附件会被拒绝。即便消息角色是用户，只要来源标为工作目录或运行环境，也会停止请求。输入的文字会原样发往校方服务，请勿包含密码、路径或敏感材料。
 
 ## 让 Orca 原生 Chat 使用相同的入口
 
-[Orca 的 DeepSeek Harness 支持说明](https://orca.dev/docs/agents/supported)列出了原生 Chat 使用的 `dsh --profile acp`。该版本的[原生启动逻辑](https://github.com/stablyai/orca/blob/v1.4.323/src/main/dsh/dsh-acp-launch-spec.ts)与终端命令设置分开。仅修改终端的 Command 可能不会影响 Chat。
+[Orca 原生 Chat 文档](https://orca.dev/docs/agents/native-chat)列出了 DeepSeek Harness 使用的 `dsh --profile acp`。该版本的[原生启动逻辑](https://github.com/stablyai/orca/blob/v1.4.323/src/main/dsh/dsh-acp-launch-spec.ts)与终端命令设置分开。仅修改终端的 Command 可能不会影响 Chat。
 
 1. 保存工作，完整退出 Orca，包括托盘。用独立的 Windows PowerShell 在本仓库目录运行下方命令。启动器遇到仍在运行的 Orca 会停止，不会强制退出它。
 2. 默认从当前用户的标准安装位置启动。如安装在别处，可在命令末尾追加 `-OrcaExe (Read-Host 'Orca.exe 完整路径')`，只选择可信的本机程序。

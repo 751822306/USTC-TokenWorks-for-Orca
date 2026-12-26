@@ -104,21 +104,73 @@ test('reject changed, missing and additional files in an existing runtime', asyn
   await assert.rejects(verifyRuntime(dir, entries), /USTC_CACHE/)
 })
 
-test('text mode strips runtime context, masks tools and rejects unexpected routes', () => {
+function textListeners() {
   const listeners = {}
-  let mask
+  let guarded
   isolateText({
-    tools: { guard: fn => assert.ok(fn()) },
+    tools: { guard: fn => { guarded = fn } },
     on: (event, fn) => { listeners[event] = fn }
   })
+  assert.ok(guarded())
+  return listeners
+}
+
+const prompt = {
+  role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }]
+}
+const request = {
+  provider, model: 'example', messages: [prompt], tools: [], toolHistory: { tools: [], updates: [] }
+}
+
+test('text mode strips runtime context, masks tools and rejects unexpected routes', () => {
+  const listeners = textListeners()
+  let mask
   listeners['agent/created']({ agent: { ctx: { tools: { restrict: value => { mask = value } } } } })
   assert.deepEqual(mask, { allow: [] })
   const presentation = listeners['system-prompt/assemble']({ contexts: ['private'], sections: ['instruction'] })
   assert.deepEqual(presentation, { contexts: [], sections: [] })
   const stream = listeners['llm/stream']
-  assert.throws(() => stream({ provider: 'other' }, assert.fail), /USTC_PROBE/)
-  assert.throws(() => stream({ provider, tools: [{}] }, assert.fail), /USTC_PROBE/)
-  assert.equal(stream({ provider, tools: [] }, () => 'sent'), 'sent')
+  assert.throws(() => stream({ ...request, provider: 'other' }, assert.fail), /USTC_PROBE/)
+  assert.throws(() => stream({ ...request, model: '' }, assert.fail), /USTC_PROBE/)
+  assert.throws(() => stream({ ...request, tools: [{}] }, assert.fail), /USTC_PROBE/)
+  assert.equal(stream(request, () => 'sent'), 'sent')
+})
+
+test('reject late system and runtime messages even when labeled as user input', () => {
+  const stream = textListeners()['llm/stream']
+  assert.throws(() => stream({ ...request, system: 'synthetic' }, assert.fail), /USTC_PROBE/)
+  for (const kind of ['runtime-context', 'working-directory', 'skill-invocation', 'system-prompt', 'tool-registry']) {
+    const injected = { ...prompt, source: { kind } }
+    assert.throws(() => stream({ ...request, messages: [injected, prompt] }, assert.fail), /USTC_PROBE/)
+  }
+  for (const messages of [[], undefined, [{ ...prompt, source: undefined }], [{ ...prompt, role: 'developer' }, prompt]]) {
+    assert.throws(() => stream({ ...request, messages }, assert.fail), /USTC_PROBE/)
+  }
+})
+
+test('reject tool history, tool calls and attachments at the stream boundary', () => {
+  const stream = textListeners()['llm/stream']
+  for (const toolHistory of [{ tools: [{}], updates: [] }, { tools: [], updates: [{}] }, {}]) {
+    assert.throws(() => stream({ ...request, toolHistory }, assert.fail), /USTC_PROBE/)
+  }
+  for (const type of ['file', 'image', 'tool-call', 'tool-addition', 'reasoning']) {
+    const message = { ...prompt, content: [...prompt.content, { type, text: 'synthetic' }] }
+    assert.throws(() => stream({ ...request, messages: [message] }, assert.fail), /USTC_PROBE/)
+  }
+})
+
+test('preserve text conversation only with replies from the selected school model', () => {
+  const stream = textListeners()['llm/stream']
+  const reply = {
+    role: 'assistant', source: { kind: 'model', provider, model: request.model },
+    content: [{ type: 'reasoning', text: 'synthetic' }, { type: 'text', text: 'OK' }]
+  }
+  const conversation = message => ({ ...request, messages: [prompt, message, prompt] })
+  assert.equal(stream(conversation(reply), () => 'sent'), 'sent')
+  for (const change of [{ provider: 'other' }, { model: 'other' }, { kind: 'tool' }]) {
+    const message = { ...reply, source: { ...reply.source, ...change } }
+    assert.throws(() => stream(conversation(message), assert.fail), /USTC_PROBE/)
+  }
 })
 
 test('a silent ACP request times out even with no transport response', async () => {

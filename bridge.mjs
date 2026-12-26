@@ -69,6 +69,27 @@ export function directoryAccess(accounts, school) {
   }
 }
 
+// DSH can add context after prompt assembly, including messages with role
+// "user". Check the source and blocks on the final request, not just the role.
+function textOnly(request) {
+  const { messages, system, tools, toolHistory, model } = request
+  const empty = list => Array.isArray(list) && list.length === 0
+  if (request.provider !== provider || typeof model !== 'string' || !model) return false
+  if (system !== undefined && system !== '') return false
+  if (tools !== undefined && !empty(tools)) return false
+  if (toolHistory !== undefined && (!empty(toolHistory?.tools) || !empty(toolHistory?.updates))) return false
+  if (!Array.isArray(messages) || messages.at(-1)?.role !== 'user') return false
+  return messages.every(message => {
+    const { role, source, content } = message ?? {}
+    const user = role === 'user' && source?.kind === 'user'
+    const reply = role === 'assistant' && source?.kind === 'model' &&
+      source.provider === provider && source.model === model
+    return (user || reply) && Array.isArray(content) && content.length > 0 &&
+      content.every(block => typeof block?.text === 'string' &&
+        (block.type === 'text' || (reply && block.type === 'reasoning')))
+  })
+}
+
 export function isolateText(ctx) {
   ctx.tools.guard(() => 'Tools disabled for text checks.')
   // A guard prevents execution but does not remove the tool schemas.
@@ -81,7 +102,7 @@ export function isolateText(ctx) {
     ...assembly, sections: [], contexts: []
   }))
   ctx.on('llm/stream', (request, next) => {
-    if (request.provider !== provider || request.tools?.length) throw Error('USTC_PROBE')
+    if (!textOnly(request)) throw Error('USTC_PROBE')
     return next()
   })
 }
