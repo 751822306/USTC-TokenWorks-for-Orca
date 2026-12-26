@@ -1,0 +1,98 @@
+// Cordis plugin loaded only by the private ACP profile. All package imports
+// resolve against the installed TokenWorks runtime, never the current project.
+import { createRequire } from 'node:module'
+import { readFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const app = resolve(process.execPath, '../../../../../../app/dsh')
+const installed = createRequire(join(app, 'package.json'))
+export const load = spec => import(pathToFileURL(installed.resolve(spec)))
+export const provider = 'ustc-llm'
+export const name = 'ustc-ready'
+export const inject = ['llm', 'tools', 'desktopServices', 'tokenworksConfiguration']
+
+// Retain the publisher's order within each family. No pinned model or fallback
+// to a personal provider. A listed route must also exist in the live adapter.
+export function chooseModel(snapshot, catalog) {
+  if (snapshot?.provider !== provider || snapshot.ready !== true) throw Error('USTC_DIRECTORY')
+  const ids = new Set(catalog.filter(r => r.provider === provider).map(r => r.id))
+  const options = snapshot.models.map(r => r.id).filter(id => typeof id === 'string' && id && ids.has(id))
+  const choice = options.find(id => /^deepseek.*flash/i.test(id))
+    ?? options.find(id => /^deepseek/i.test(id)) ?? options[0]
+  if (!choice) throw Error('USTC_NO_MODEL')
+  return choice
+}
+
+export function settings(bundle) {
+  const rows = bundle.flatMap(layer => layer.insert ?? [])
+  function config(spec) {
+    const matches = rows.filter(row => row.name === spec)
+    if (matches.length !== 1 || matches[0].disabled) throw Error('USTC_BUNDLE')
+    return matches[0].config
+  }
+  const oidc = config('@eduwork/dsh-oidc')
+  const school = config('@ustc/tokenworks-bootstrap')
+  const endpoint = new URL(school.bootstrapUrl)
+  if (oidc.backend !== 'desktop' || school.enabled !== true || school.routeId !== provider ||
+      school.allowInsecureDevelopment || !school.profileId || endpoint.protocol !== 'https:' ||
+      !endpoint.hostname.endsWith('.ustc.edu.cn') || endpoint.username || endpoint.password) {
+    throw Error('USTC_POLICY')
+  }
+  return { oidc, school }
+}
+
+// The provider owns the file format. Never parse its store or call a method
+// that returns credentials here. Run once with writes denied before mounting.
+export async function mountStore(scope) {
+  const { default: Store } = await load('@deepseek-ai/dsh-credentials-local')
+  await scope.plugin(Store, {
+    dshHome: join(process.env.APPDATA, 'tokenworks-desktop-harness'),
+    watch: false
+  })
+  const service = scope.get('credentials')
+  if (!service) throw Error('USTC_STORE')
+  return service
+}
+
+export function directoryAccess(accounts, school) {
+  return {
+    authorizedFetch(profile, endpoint, init) {
+      if (profile !== school.profileId || endpoint !== school.bootstrapUrl ||
+          (init?.method ?? 'GET') !== 'GET' || init?.body != null) throw Error('USTC_ROUTE')
+      return accounts.authorizedFetch(profile, endpoint, init)
+    }
+  }
+}
+
+export async function apply(ctx) {
+  if (process.env.USTC_ORCA_PROBE === '1') ctx.tools.guard(() => 'Tools disabled for text checks.')
+  const patch = join(app, 'node_modules/@ustc/tokenworks-desktop/cordis.patch.yml')
+  const { oidc, school } = settings(JSON.parse(await readFile(patch, 'utf8')))
+
+  // Keep the desktop store separate from the ACP profile. The official OIDC
+  // plugin receives only its resolution capability, never a write interface.
+  const store = await mountStore(ctx.isolate('credentials'))
+  const login = ctx.isolate('credentials').isolate('oidcAccounts')
+  await login.plugin(scope => {
+    scope.provide('credentials', { resolve: store.resolve.bind(store) })
+  })
+  await login.plugin((await load('@eduwork/dsh-oidc')).default, oidc)
+  const accounts = login.get('oidcAccounts')
+  if (!accounts) throw Error('USTC_OIDC')
+
+  // Do not grant the directory plugin account management or logout on a 401.
+  const campus = login.isolate('oidcAccounts')
+  await campus.plugin(scope => {
+    scope.provide('oidcAccounts', directoryAccess(accounts, school))
+  })
+  await campus.plugin(await load('@ustc/tokenworks-bootstrap'), {
+    ...school, reportUrl: '', usageUrl: '', quotaResetUrl: '', failureUrl: ''
+  })
+  const directory = campus.get('tokenworksBootstrap')
+  if (!directory) throw Error('USTC_BOOTSTRAP')
+  await directory.refresher.refresh()
+  const model = chooseModel(directory.snapshot(), await ctx.llm.listModels(provider))
+  await ctx.llm.resolveCallConfig({ provider, model })
+  ctx.provide('ustcReady', { model })
+}

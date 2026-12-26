@@ -1,0 +1,141 @@
+// A real stdio ACP client for the same dsh.cmd that Orca discovers on PATH.
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+import { createInterface } from 'node:readline/promises'
+import { Readable, Writable } from 'node:stream'
+import { stripVTControlCharacters } from 'node:util'
+import { load, provider } from './bridge.mjs'
+
+export function schoolOptions(config) {
+  const model = config?.find(row => row.id === 'model')
+  const rows = model?.options.flatMap(item => item.options ?? [item]) ?? []
+  const choices = rows.map(({ value }) => {
+    const tuple = JSON.parse(value)
+    if (!Array.isArray(tuple) || tuple.length !== 2 || tuple[0] !== provider ||
+        typeof tuple[1] !== 'string' || !tuple[1]) throw Error('unexpected provider')
+    return { value, label: stripVTControlCharacters(tuple[1]).replace(/[\r\n]/g, '') }
+  })
+  const index = choices.findIndex(row => row.value === model?.currentValue)
+  if (index < 0) throw Error('invalid default')
+  return { choices, index }
+}
+
+async function connect(mode, dir) {
+  const { ClientSideConnection, ndJsonStream } = await load('@agentclientprotocol/sdk')
+  const cwd = join(dir, 'empty')
+  mkdirSync(cwd)
+  // Include a second layer, as Orca does for its own launch-time dependencies.
+  writeFileSync(join(dir, 'check.json'), JSON.stringify([
+    { id: 'acp', inject: ['acpAppStartup', 'tools'] }
+  ]))
+  const child = spawn(process.env.ComSpec, ['/d', '/s', '/c', 'dsh.cmd --profile acp --patch check.json'], {
+    cwd: dir, windowsHide: true, windowsVerbatimArguments: true, stdio: ['pipe', 'pipe', 'pipe']
+  })
+  const finished = once(child, 'close')
+  let diagnostic = ''
+  child.stderr.on('data', data => {
+    diagnostic = String(data).match(/\bUSTC_[A-Z_]+\b/)?.[0] ?? diagnostic
+  })
+  const stream = ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout))
+  let answer = ''
+  let tool = false
+  const client = new ClientSideConnection(() => ({
+    async requestPermission() {
+      tool = true
+      return { outcome: { outcome: 'cancelled' } }
+    },
+    async sessionUpdate({ update }) {
+      if (update.sessionUpdate.startsWith('tool_')) tool = true
+      if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
+        answer += update.content.text
+      }
+    }
+  }), stream)
+
+  let stage = 'initialize'
+  let input
+  let timer
+  function limit() {
+    clearTimeout(timer)
+    timer = setTimeout(() => { child.stdin.end() }, 60000)
+  }
+  try {
+    limit()
+    const hello = await client.initialize({ protocolVersion: 1, clientCapabilities: {} })
+    if (hello.protocolVersion !== 1) throw Error('protocol')
+    stage = 'session/new'
+    const session = await client.newSession({ cwd, mcpServers: [] })
+    const { sessionId } = session
+    const { choices, index } = schoolOptions(session.configOptions)
+    console.log('ACP v1 · ' + provider + ' · ' + choices.length + ' 个模型')
+    if (mode !== 'test') {
+      choices.forEach((row, i) => console.log(i + 1, row.label, i === index ? '(默认)' : ''))
+    }
+    let choice = choices[index]
+    if (mode === 'chat') {
+      clearTimeout(timer)
+      input = createInterface({ input: process.stdin, output: process.stdout })
+      const pick = (await input.question('模型序号（回车使用默认）> ')).trim()
+      if (pick) choice = choices[Number(pick) - 1]
+      if (!choice) throw Error('invalid choice')
+      limit()
+    }
+    if (mode !== 'list') {
+      stage = 'session/set_config_option'
+      const selection = await client.setSessionConfigOption({ sessionId, configId: 'model', value: choice.value })
+      const active = selection.configOptions.find(row => row.id === 'model')
+      if (active?.currentValue !== choice.value) throw Error('selection')
+      for (;;) {
+        clearTimeout(timer)
+        const text = input ? (await input.question('你（/exit 退出）> ')).trim()
+          : 'Do not use any tools. Reply with exactly the uppercase word OK.'
+        if (text === '/exit') break
+        if (!text) continue
+        limit()
+        stage = 'session/prompt'
+        answer = ''
+        tool = false
+        const result = await client.prompt({ sessionId, prompt: [{ type: 'text', text }] })
+        if (tool || result.stopReason !== 'end_turn' || !answer.trim()) throw Error('incomplete')
+        if (!input) {
+          if (answer.trim() !== 'OK') throw Error('unexpected response')
+          console.log('模型回复 OK · end_turn')
+          break
+        }
+        console.log(stripVTControlCharacters(answer.trim()))
+      }
+    }
+    stage = 'session/close'
+    limit()
+    await client.closeSession({ sessionId })
+    console.log('会话已关闭')
+  } catch {
+    console.error('ACP 失败', stage, diagnostic, '请检查登录、校园网和模型可用性。')
+    process.exitCode = 1
+  } finally {
+    clearTimeout(timer)
+    input?.close()
+    child.stdin.end()
+    const [code] = await finished
+    if (code !== 0) process.exitCode = 1
+  }
+}
+
+if (import.meta.main) {
+  const mode = process.argv[2]
+  const state = process.env.USTC_ORCA_STATE
+  if (process.env.USTC_ORCA_PROBE !== '1' || !state || !['list','test','chat'].includes(mode)) {
+    throw Error('Use start.ps1')
+  }
+  const dir = mkdtempSync(join(state, 'client-'))
+  try {
+    await connect(mode, dir)
+  } catch {
+    console.error('请检查词元工坊安装目录和随附的 ACP SDK。')
+    process.exitCode = 1
+  } finally {
+    if (dirname(dir) === state && basename(dir).startsWith('client-')) rmSync(dir, { recursive: true, force: true })
+  }
+}

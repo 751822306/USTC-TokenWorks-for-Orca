@@ -1,0 +1,11 @@
+# Repository allowlist. Runtime state, generated patches and local settings stay private.
+*
+!/.gitignore
+!/README.md
+!/start.ps1
+!/bridge.mjs
+!/launch.mjs
+!/check.mjs
+!/test.mjs
+!/bin/
+!/bin/dsh.cmd
