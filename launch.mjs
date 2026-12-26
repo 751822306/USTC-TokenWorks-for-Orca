@@ -21,7 +21,12 @@ function overlay(state, probe) {
     'llm-pi-ai', 'llm-deepseek', 'llm-deepseek-account', 'agent-default-model',
     'session-title-llm', 'llm-retry', 'session-query-sqlite', 'otel', 'session-telemetry-otel'
   ]
-  if (probe) disabled.push('agent-instructions', 'skill-filesystem', 'upstream-skills')
+  if (probe) disabled.push(
+    'agent-instructions', 'skill-filesystem', 'upstream-skills', 'working-directory-context',
+    'mcp-resources', 'tool-skill', 'tool-subagent-control', 'tool-subagent', 'tool-subagent-fork',
+    'tool-agent-team', 'tool-bash', 'tool-pwsh', 'tool-fs', 'tool-fs-search', 'tool-web', 'tool-jobs',
+    'tool-todo', 'tool-goal', 'tool-workflow'
+  )
   const rows = disabled.map(id => ({ id, disabled: true }))
   if (!probe) rows.push({ id: 'session-persistence-jsonl', config: { root: join(state, 'sessions') } })
   rows.push({

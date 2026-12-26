@@ -1,13 +1,17 @@
 // Cordis plugin loaded only by the private ACP profile. All package imports
-// resolve against the installed TokenWorks runtime, never the current project.
+// resolve against the verified DSH copy, never a mutable resources/app.
 import { createRequire } from 'node:module'
 import { readFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { runtimeDir } from './runtime.mjs'
 
-const app = resolve(process.execPath, '../../../../../../app/dsh')
-const installed = createRequire(join(app, 'package.json'))
-export const load = spec => import(pathToFileURL(installed.resolve(spec)))
+const state = process.env.USTC_ORCA_STATE
+const app = state && isAbsolute(state) ? join(state, runtimeDir, 'dsh') : undefined
+export const load = spec => {
+  if (!app) throw Error('USTC_STATE')
+  return import(pathToFileURL(createRequire(join(app, 'package.json')).resolve(spec)))
+}
 export const provider = 'ustc-llm'
 export const name = 'ustc-ready'
 export const inject = ['llm', 'tools', 'desktopServices', 'tokenworksConfiguration']
@@ -65,8 +69,25 @@ export function directoryAccess(accounts, school) {
   }
 }
 
+export function isolateText(ctx) {
+  ctx.tools.guard(() => 'Tools disabled for text checks.')
+  // A guard prevents execution but does not remove the tool schemas.
+  ctx.on('agent/created', ({ agent }) => {
+    agent.ctx.tools.restrict({ allow: [] })
+  })
+  // The stock ACP profile contributes instructions and runtime context even
+  // when the workspace is empty. Text checks need only the user's messages.
+  ctx.on('system-prompt/assemble', assembly => ({
+    ...assembly, sections: [], contexts: []
+  }))
+  ctx.on('llm/stream', (request, next) => {
+    if (request.provider !== provider || request.tools?.length) throw Error('USTC_PROBE')
+    return next()
+  })
+}
+
 export async function apply(ctx) {
-  if (process.env.USTC_ORCA_PROBE === '1') ctx.tools.guard(() => 'Tools disabled for text checks.')
+  if (process.env.USTC_ORCA_PROBE === '1') isolateText(ctx)
   const patch = join(app, 'node_modules/@ustc/tokenworks-desktop/cordis.patch.yml')
   const { oidc, school } = settings(JSON.parse(await readFile(patch, 'utf8')))
 

@@ -1,5 +1,5 @@
 // A real stdio ACP client for the same dsh.cmd that Orca discovers on PATH.
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
@@ -7,6 +7,52 @@ import { createInterface } from 'node:readline/promises'
 import { Readable, Writable } from 'node:stream'
 import { stripVTControlCharacters } from 'node:util'
 import { load, provider } from './bridge.mjs'
+
+export function textEnvironment(home, env = process.env) {
+  const system = join(env.SystemRoot, 'System32')
+  return {
+    SystemRoot: env.SystemRoot, WINDIR: env.SystemRoot, SystemDrive: env.SystemDrive,
+    ComSpec: join(system, 'cmd.exe'), OS: env.OS, PROCESSOR_ARCHITECTURE: env.PROCESSOR_ARCHITECTURE,
+    PATH: [join(import.meta.dirname, 'bin'), system, env.SystemRoot].join(';'), PATHEXT: '.EXE;.CMD',
+    HOME: home, USERPROFILE: home, LOCALAPPDATA: home, TMP: home, TEMP: home,
+    APPDATA: env.APPDATA, USTC_ORCA_NODE: process.execPath, USTC_ORCA_PROBE: '1',
+    USTC_ORCA_STATE: env.USTC_ORCA_STATE, DSH_HOME: env.USTC_ORCA_STATE
+  }
+}
+
+export async function withDeadline(operation, ms = 60000) {
+  let timer
+  try {
+    return await Promise.race([operation, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error('USTC_TIMEOUT')), ms)
+    })])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+// cmd.exe owns the Node server. Bound both EOF and the final wait, and
+// never target another session by executable name.
+export async function closeChild(child, finished, grace = 5000) {
+  child.stdin.end()
+  try {
+    return await withDeadline(finished, grace)
+  } catch {
+    if (child.pid && child.exitCode === null && child.signalCode === null) {
+      spawnSync(join(process.env.SystemRoot, 'System32', 'taskkill.exe'),
+        ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore', timeout: 5000 })
+    }
+    try {
+      await withDeadline(finished, grace)
+    } catch {
+      child.stdin.destroy()
+      child.stdout.destroy()
+      child.stderr.destroy()
+      child.unref()
+    }
+    throw Error('USTC_SHUTDOWN')
+  }
+}
 
 export function schoolOptions(config) {
   const model = config?.find(row => row.id === 'model')
@@ -26,14 +72,18 @@ async function connect(mode, dir) {
   const { ClientSideConnection, ndJsonStream } = await load('@agentclientprotocol/sdk')
   const cwd = join(dir, 'empty')
   mkdirSync(cwd)
+  const home = join(dir, 'home')
+  mkdirSync(home)
+  const env = textEnvironment(home)
   // Include a second layer, as Orca does for its own launch-time dependencies.
   writeFileSync(join(dir, 'check.json'), JSON.stringify([
     { id: 'acp', inject: ['acpAppStartup', 'tools'] }
   ]))
-  const child = spawn(process.env.ComSpec, ['/d', '/s', '/c', 'dsh.cmd --profile acp --patch check.json'], {
-    cwd: dir, windowsHide: true, windowsVerbatimArguments: true, stdio: ['pipe', 'pipe', 'pipe']
+  const child = spawn(env.ComSpec, ['/d', '/s', '/c', 'dsh.cmd --profile acp --patch check.json'], {
+    env, cwd: dir, windowsHide: true, windowsVerbatimArguments: true, stdio: ['pipe', 'pipe', 'pipe']
   })
-  const finished = once(child, 'close')
+  const finished = once(child, 'close').catch(() => [1])
+  child.stdin.on('error', () => { /* an exited server can close its pipe first */ })
   let diagnostic = ''
   child.stderr.on('data', data => {
     diagnostic = String(data).match(/\bUSTC_[A-Z_]+\b/)?.[0] ?? diagnostic
@@ -56,17 +106,11 @@ async function connect(mode, dir) {
 
   let stage = 'initialize'
   let input
-  let timer
-  function limit() {
-    clearTimeout(timer)
-    timer = setTimeout(() => { child.stdin.end() }, 60000)
-  }
   try {
-    limit()
-    const hello = await client.initialize({ protocolVersion: 1, clientCapabilities: {} })
+    const hello = await withDeadline(client.initialize({ protocolVersion: 1, clientCapabilities: {} }))
     if (hello.protocolVersion !== 1) throw Error('protocol')
     stage = 'session/new'
-    const session = await client.newSession({ cwd, mcpServers: [] })
+    const session = await withDeadline(client.newSession({ cwd, mcpServers: [] }))
     const { sessionId } = session
     const { choices, index } = schoolOptions(session.configOptions)
     console.log('ACP v1 · ' + provider + ' · ' + choices.length + ' 个模型')
@@ -75,29 +119,25 @@ async function connect(mode, dir) {
     }
     let choice = choices[index]
     if (mode === 'chat') {
-      clearTimeout(timer)
       input = createInterface({ input: process.stdin, output: process.stdout })
       const pick = (await input.question('模型序号（回车使用默认）> ')).trim()
       if (pick) choice = choices[Number(pick) - 1]
       if (!choice) throw Error('invalid choice')
-      limit()
     }
     if (mode !== 'list') {
       stage = 'session/set_config_option'
-      const selection = await client.setSessionConfigOption({ sessionId, configId: 'model', value: choice.value })
+      const selection = await withDeadline(client.setSessionConfigOption({ sessionId, configId: 'model', value: choice.value }))
       const active = selection.configOptions.find(row => row.id === 'model')
       if (active?.currentValue !== choice.value) throw Error('selection')
       for (;;) {
-        clearTimeout(timer)
         const text = input ? (await input.question('你（/exit 退出）> ')).trim()
           : 'Do not use any tools. Reply with exactly the uppercase word OK.'
         if (text === '/exit') break
         if (!text) continue
-        limit()
         stage = 'session/prompt'
         answer = ''
         tool = false
-        const result = await client.prompt({ sessionId, prompt: [{ type: 'text', text }] })
+        const result = await withDeadline(client.prompt({ sessionId, prompt: [{ type: 'text', text }] }))
         if (tool || result.stopReason !== 'end_turn' || !answer.trim()) throw Error('incomplete')
         if (!input) {
           if (answer.trim() !== 'OK') throw Error('unexpected response')
@@ -108,18 +148,21 @@ async function connect(mode, dir) {
       }
     }
     stage = 'session/close'
-    limit()
-    await client.closeSession({ sessionId })
+    await withDeadline(client.closeSession({ sessionId }))
     console.log('会话已关闭')
-  } catch {
+  } catch (error) {
+    if (error.message === 'USTC_TIMEOUT') diagnostic = 'USTC_TIMEOUT'
     console.error('ACP 失败', stage, diagnostic, '请检查登录、校园网和模型可用性。')
     process.exitCode = 1
   } finally {
-    clearTimeout(timer)
     input?.close()
-    child.stdin.end()
-    const [code] = await finished
-    if (code !== 0) process.exitCode = 1
+    try {
+      const [code] = await closeChild(child, finished)
+      if (code !== 0) process.exitCode = 1
+    } catch {
+      console.error('USTC_SHUTDOWN · 退出超时，请检查本次进程和临时目录。')
+      process.exitCode = 1
+    }
   }
 }
 

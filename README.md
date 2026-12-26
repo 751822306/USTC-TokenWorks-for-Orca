@@ -7,9 +7,11 @@
 ## 先确认条件
 
 - Windows x64、Windows PowerShell 5.1 和本机 Orca。实测环境为 Windows 11、Orca CLI 1.4.323。
-- 使用学校发布的词元工坊。当前脚本针对 **TokenWorks 0.3.3 系列、DSH 0.3.0-rc.3**，实测桌面构建 0.3.3.1106，随附 Node.js 24.24.0 和 ACP SDK 1.4.0。无需另装 Node.js、全局 DSH 或 npm 依赖。其他版本会停止，请先核对兼容性。
+- 使用学校发布的[词元工坊 0.3.3](https://tokenworks.ustc.edu.cn/releases/0.3.3.html)。当前仅支持 **Windows x64 桌面构建 0.3.3.1106**，随附 DSH 0.3.0-rc.3、Node.js 24.24.0 和 ACP SDK 1.4.0。无需另装 Node.js、全局 DSH 或 npm 依赖。其他构建会停止，请先核对兼容性。
 - 先在[词元工坊](https://tokenworks.ustc.edu.cn/guide/)中完成中国科大统一身份认证，等应用取得配置，确认能正常聊天。学校网关需要校园网 IP，校外请先连学校认可的 iWAN。无需填写 API Key，也不要复制登录文件。
-- 只从可信来源获取本仓库并审阅脚本，放在只有自己可改的本地目录。启动器核对词元工坊主程序的学校签名和随附 Node 的签名，无法逐一验证安装目录里的脚本。请使用未被修改的官方安装目录。
+- 只从可信来源获取本仓库并审阅脚本。仓库、词元工坊和独立数据目录均应放在可信的本地磁盘，避免其他人写入。请使用完整的官方安装目录，不要手动解包或替换厂商文件。
+
+启动器核对中国科学技术大学和 OpenJS Foundation 的程序签名，再由 [runtime.mjs](runtime.mjs) 对照[校方稳定版清单](https://tokenworks.ustc.edu.cn/desktop/stable/latest-windows-amd64.json)所列签名安装包中已核实的 `app.asar` 哈希。仅在原文件缺失时检查同目录的 `app.asar.bak`，要求内容与原包完全一致。启动器不会从另行展开的 `resources/app` 加载 DSH。校方更新构建后，维护者需要重新核对签名、归档布局、依赖和协议兼容性。
 
 ## 在 Orca 终端验证和聊天
 
@@ -25,7 +27,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $start -TokenWorks
 
 | 模式 | 判断依据 |
 | --- | --- |
-| `Check` | 检查安装、版本及 6 项本地测试。不会请求模型。 |
+| `Check` | 检查安装、版本、归档或已有副本，并运行 14 项离线测试。不会请求模型。 |
 | `List` | 联网完成 ACP 握手和新建会话，打印当前账号的校方模型与默认项。此时还没有验证推理。 |
 | `Test` | 从本次目录选择默认项，显式设定模型后发送一条只要求回复 `OK` 的消息。应看到 `模型回复 OK · end_turn`、`会话已关闭` 且命令正常退出。需要少量学校额度。 |
 
@@ -35,7 +37,9 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $start -TokenWorks
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $start -TokenWorksDir $tw -Mode Chat
 ```
 
-`List`、`Test` 和 `Chat` 使用临时空工作区、只读模式和工具禁用规则，不挂载 MCP。它们适合验证和文字对话。正常退出会清理临时会话。提示和上下文仍会发往学校模型服务，请勿发送密码或敏感材料。
+首次运行 `List`、`Test`、`Chat` 或 `Orca` 时，启动器会在独立数据目录创建经过校验的 DSH 本地副本，可能需要几分钟。以后每次运行启动器都会重新校验副本。不要共享、打包或提交副本。
+
+`List`、`Test` 和 `Chat` 使用临时空工作区、临时用户目录和只读模式。子进程保留 `APPDATA`，供官方组件读取已有登录状态。这些模式不挂载 MCP，禁用工具、技能提示、工作目录提示及项目指令。正常退出会清理临时会话。你输入的文字与本次会话的上文会发往学校模型服务，请勿发送密码或敏感材料。
 
 ## 让 Orca 原生 Chat 使用相同的入口
 
@@ -58,15 +62,18 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\start.ps1 -Token
 1. `bin/dsh.cmd` 调用词元工坊随附的 Node。[`launch.mjs`](launch.mjs) 用 [DSH 的 profile 启动接口](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/cli/README.zh.md)为每次连接创建独立的 ACP 配置，保留 Orca 传入的附加补丁顺序。
 2. 官方桌面插件在临时目录自行取得和验证签名部署。[`bridge.mjs`](bridge.mjs) 在内存中使用随附的插件设置，让官方 OIDC 组件使用本机已登录状态。先由禁止写入的子进程检查官方存储能否加载，再仅向登录组件提供读取能力。校方目录组件只能通过该授权接口获取对应的配置，不获得登出权限。脚本不自行读取令牌值。
 3. 避免让通用提供方处理校方路由。先等校方目录就绪，核对目录与 DSH 适配器的交集并解析默认调用配置，再开放 ACP。等待条件放在 ACP 启动阶段，保留 Orca 对会话的权限依赖。默认优先选目录中的 DeepSeek Flash，其次为其他 DeepSeek，最后为交集中的首项。不会回退到个人提供方。
-4. 可选模型随账号、授权和学校部署变化，以[校方教程第 11 节](https://tokenworks.ustc.edu.cn/guide/)及当前会话为准。目录可见不保证模型当时在线，也不保证额度充足。
+4. 可选模型随账号、授权和学校部署变化，详见[校方教程第 11 节](https://tokenworks.ustc.edu.cn/guide/)。以本次会话的实际目录为准。学校平台的健康状态有采样延迟，也可能包含当前账号无权调用的模型。目录可见和状态正常都不能代替一次真实回复。
 
-**验证范围**　已用随附 ACP SDK 经本仓库的 `dsh.cmd --profile acp` 完成真实对话。显式选择和使用隐式默认模型均收到 `OK` 和 `end_turn`，再成功关闭会话。已测试带额外启动依赖的补丁和交互终端选模、退出。未重启现有 Orca 验证图形界面的命令发现，未测试全部模型、会话恢复、附件、远程主机或工具执行。此组合依赖当前安装包的插件布局，学校和厂商未承诺兼容。
+**验证范围**　已用随附 ACP SDK 经本仓库的 `dsh.cmd --profile acp` 和附加启动补丁完成真实对话。隐式默认和显式切换至另一模型均收到 `OK` 与 `end_turn`，会话成功关闭，进程正常退出。未重启现有 Orca 验证图形界面的命令发现，未测试全部模型、会话恢复、附件、远程主机或工具执行。此组合依赖当前安装包的插件布局，学校和厂商未承诺兼容。
 
 ## 排错
 
 | 现象 | 操作 |
 | --- | --- |
 | 检查安装或签名失败 | 选择含主程序的目录，确认使用学校发布的完整版本。不要关闭签名检查或替换厂商文件。 |
+| `USTC_ARCHIVE` | 核对构建、归档、原生依赖和磁盘空间。只使用学校发布的完整安装，勿自行改写校验值。 |
+| `USTC_CACHE` | 完全退出使用该副本的进程，核对独立目录里的 `dsh-*` 副本。确认无误后将其移出该目录，再运行 `List` 重建。保留 `sessions`。 |
+| `USTC_TIMEOUT` 或 `USTC_SHUTDOWN` | 单次 ACP 操作限时 60 秒。关闭输入后若 5 秒内未退出，文字客户端尝试结束自己启动的进程树。检查本次进程及临时目录，勿按进程名批量结束其他会话。 |
 | `USTC_STORE`、`USTC_STARTUP` 或握手失败 | 在词元工坊中确认登录、校内网络和授权。若登录过期，在官方客户端重新认证，关闭旧连接再试。 |
 | `pi-ai adapter does not own provider ustc-llm` | 重跑 `Test`。若通过，核对 Orca 是否完整退出后从此脚本启动，排除其他同名 DSH 或旧会话。若原生 Chat 仍未选中入口，可在内置终端使用 `Chat`。 |
 | 模型下线、`has no configured model`、限流或超时 | 重新运行 `List` 并新建会话，按当前目录选模。核对校园网和额度。不要循环重发。 |
@@ -75,5 +82,5 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\start.ps1 -Token
 ## 退出与回滚
 
 - 文字模式输入 `/exit`。原生模式保存工作后退出 Orca，再从原来的快捷方式启动。没有常驻代理、计划任务或永久 PATH 修改，也无需覆盖原 DSH 配置。
-- 独立数据目录默认为 `%LOCALAPPDATA%\USTC-TokenWorks-for-Orca`，可用 `-DataRoot` 指定其他已存在的私有父目录。原生模式在其中的 `sessions` 保存会话，异常退出可能留下临时目录。Orca 自己也可能保留历史。不要共享或提交这些文件。
+- 独立数据目录默认为 `%LOCALAPPDATA%\USTC-TokenWorks-for-Orca`，可用 `-DataRoot` 指定其他已存在的私有父目录。原生模式在其中的 `sessions` 保存会话，`dsh-*` 为可重建的本地副本。异常退出可能留下 `preparing-*`、`client-*` 或 `runtime-*` 临时目录。Orca 自己也可能保留历史。不要共享或提交这些文件。
 - 如需彻底移除，先确认程序已退出并处理好要保留的会话，再移除本项目独立目录及源码。不要删除词元工坊或其他 DSH 的数据。撤销登录请使用词元工坊的账号菜单。

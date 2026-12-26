@@ -11,26 +11,26 @@ $ErrorActionPreference = 'Stop'
 $root = (Get-Item -LiteralPath $TokenWorksDir).FullName
 $bin = Join-Path $PSScriptRoot 'bin'
 $node = Join-Path $root 'resources\runtime\primary-runtime\dependencies\node\bin\node.exe'
-$runtime = Join-Path $root 'resources\app\dsh\node_modules\@deepseek-ai\dsh\package.json'
 # Chinese strings as Unicode code points for Windows PowerShell 5.1 on any locale.
 $product = -join [char[]](0x8bcd,0x5143,0x5de5,0x574a)
 $school = -join [char[]](0x4e2d,0x56fd,0x79d1,0x5b66,0x6280,0x672f,0x5927,0x5b66)
 $desktop = Join-Path $root ($product + '.exe')
-foreach ($file in @($desktop, $node, $runtime, (Join-Path $bin 'dsh.cmd'))) {
+foreach ($file in @($desktop, $node, (Join-Path $bin 'dsh.cmd'))) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
         throw 'Incomplete installation. Select the installed TokenWorks 0.3.3 folder.'
     }
 }
 $signature = Get-AuthenticodeSignature -LiteralPath $desktop
+$nodeSignature = Get-AuthenticodeSignature -LiteralPath $node
 if ($signature.Status -ne 'Valid' -or
     $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -ne $school -or
-    (Get-AuthenticodeSignature -LiteralPath $node).Status -ne 'Valid') {
+    $nodeSignature.Status -ne 'Valid' -or
+    $nodeSignature.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'OpenJS Foundation') {
     throw 'Cannot verify the desktop publisher or Node signature. Check the official installer.'
 }
 $version = (Get-Item -LiteralPath $desktop).VersionInfo.ProductVersion
-$dsh = (Get-Content -LiteralPath $runtime -Raw -Encoding UTF8 | ConvertFrom-Json).version
-if ($version -notmatch '^0\.3\.3(\.|$)' -or $dsh -ne '0.3.0-rc.3') {
-    throw 'Unsupported build. This bridge targets TokenWorks 0.3.3 with DSH 0.3.0-rc.3.'
+if ($version -ne '0.3.3.1106' -or (Get-Item -LiteralPath $node).VersionInfo.ProductVersion -ne '24.24.0') {
+    throw 'Unsupported build. This bridge targets TokenWorks 0.3.3.1106 with its bundled Node 24.24.0.'
 }
 if ($bin.Contains(';') -or @(Get-ChildItem -LiteralPath $bin -Force |
         Where-Object { $_.Name -ne 'dsh.cmd' }).Count -ne 0) {
@@ -45,17 +45,34 @@ $info.EnvironmentVariables['PATH'] = $bin + ';' + $env:PATH
 $info.EnvironmentVariables['USTC_ORCA_NODE'] = $node
 $info.EnvironmentVariables['USTC_ORCA_STATE'] = $state
 $info.EnvironmentVariables['DSH_HOME'] = $state
-foreach ($key in @('NODE_OPTIONS','NODE_PATH','ELECTRON_RUN_AS_NODE','USTC_ORCA_PROBE','TOKENWORKS_DESKTOP_BRIDGE_FD')) {
+foreach ($key in @('NODE_OPTIONS','NODE_PATH','NODE_COMPILE_CACHE','ELECTRON_RUN_AS_NODE','USTC_ORCA_PROBE','TOKENWORKS_DESKTOP_BRIDGE_FD')) {
     $info.EnvironmentVariables.Remove($key)
 }
 
+if ($Mode -eq 'Orca' -and (Get-Process -Name 'Orca' -ErrorAction SilentlyContinue)) {
+    throw 'Save your work and fully quit Orca, including the tray, before this mode.'
+}
+if ($Mode -ne 'Check') {
+    $null = [IO.Directory]::CreateDirectory($state)
+}
+if ((Test-Path -LiteralPath $state) -and
+    ((Get-Item -LiteralPath $state).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'Use a private local data directory without a junction.'
+}
+$info.Arguments = 'runtime.mjs ' + $Mode.ToLowerInvariant()
+$info.EnvironmentVariables['UV_THREADPOOL_SIZE'] = '12'
+$prepare = [System.Diagnostics.Process]::Start($info)
+$info.EnvironmentVariables.Remove('UV_THREADPOOL_SIZE')
+if ($env:UV_THREADPOOL_SIZE) { $info.EnvironmentVariables['UV_THREADPOOL_SIZE'] = $env:UV_THREADPOOL_SIZE }
+$prepare.WaitForExit()
+if ($prepare.ExitCode -ne 0) { throw 'Cannot verify the DSH archive or local copy. See README.' }
+
 if ($Mode -eq 'Check') {
-    Write-Host "Verified TokenWorks $version and DSH $dsh. Running offline tests."
+    Write-Host "Verified TokenWorks $version and DSH 0.3.0-rc.3. Running offline tests."
     $info.Arguments = '--test test.mjs'
 } elseif ($Mode -eq 'Orca') {
-    if (Get-Process -Name 'Orca' -ErrorAction SilentlyContinue) {
-        throw 'Save your work and fully quit Orca, including the tray, before this mode.'
-    }
+    if (Get-Process -Name 'Orca' -ErrorAction SilentlyContinue) { throw 'Orca is already running.' }
+    $info.Arguments = ''
     $info.FileName = (Get-Item -LiteralPath $OrcaExe).FullName
     if ([IO.Path]::GetFileName($info.FileName) -ne 'Orca.exe') { throw 'Expected Orca.exe.' }
     $info.WorkingDirectory = Split-Path -Parent $info.FileName
@@ -64,12 +81,6 @@ if ($Mode -eq 'Check') {
     $info.Arguments = 'check.mjs ' + $Mode.ToLowerInvariant()
 }
 
-if ($Mode -ne 'Check') {
-    $null = [IO.Directory]::CreateDirectory($state)
-    if ((Get-Item -LiteralPath $state).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        throw 'Use a private local data directory without a junction.'
-    }
-}
 $child = [System.Diagnostics.Process]::Start($info)
 if ($Mode -ne 'Orca') {
     $child.WaitForExit()

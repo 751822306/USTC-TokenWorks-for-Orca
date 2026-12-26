@@ -5,6 +5,7 @@
 !/start.ps1
 !/bridge.mjs
 !/launch.mjs
+!/runtime.mjs
 !/check.mjs
 !/test.mjs
 !/bin/
