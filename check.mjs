@@ -68,6 +68,29 @@ export function schoolOptions(config) {
   return { choices, index }
 }
 
+// readline can close on EOF without settling a pending question. Cancel it
+// so the client still reaches session/close and releases the server process.
+export function chatInput(input, output) {
+  const reader = createInterface({ input, output })
+  const controller = new AbortController()
+  const { signal } = controller
+  reader.once('close', () => controller.abort())
+  return {
+    async question(prompt) {
+      if (signal.aborted) return '/exit'
+      try {
+        const line = await reader.question(prompt, { signal })
+        // EOF can also emit a final, unterminated line before closing.
+        return signal.aborted ? '/exit' : line.trim()
+      } catch (error) {
+        if (signal.aborted && error.code === 'ABORT_ERR') return '/exit'
+        throw error
+      }
+    },
+    close: () => reader.close()
+  }
+}
+
 async function connect(mode, dir) {
   const { ClientSideConnection, ndJsonStream } = await load('@agentclientprotocol/sdk')
   const cwd = join(dir, 'empty')
@@ -117,20 +140,17 @@ async function connect(mode, dir) {
     if (mode !== 'test') {
       choices.forEach((row, i) => console.log(i + 1, row.label, i === index ? '(默认)' : ''))
     }
-    let choice = choices[index]
-    if (mode === 'chat') {
-      input = createInterface({ input: process.stdin, output: process.stdout })
-      const pick = (await input.question('模型序号（回车使用默认）> ')).trim()
-      if (pick) choice = choices[Number(pick) - 1]
+    if (mode === 'chat') input = chatInput(process.stdin, process.stdout)
+    const pick = input ? await input.question('模型序号（回车使用默认）> ') : ''
+    if (mode !== 'list' && pick !== '/exit') {
+      const choice = pick ? choices[Number(pick) - 1] : choices[index]
       if (!choice) throw Error('invalid choice')
-    }
-    if (mode !== 'list') {
       stage = 'session/set_config_option'
       const selection = await withDeadline(client.setSessionConfigOption({ sessionId, configId: 'model', value: choice.value }))
       const active = selection.configOptions.find(row => row.id === 'model')
       if (active?.currentValue !== choice.value) throw Error('selection')
       for (;;) {
-        const text = input ? (await input.question('你（/exit 退出）> ')).trim()
+        const text = input ? await input.question('你（/exit 退出）> ')
           : 'Do not use any tools. Reply with exactly the uppercase word OK.'
         if (text === '/exit') break
         if (!text) continue

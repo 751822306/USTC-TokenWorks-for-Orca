@@ -27,11 +27,11 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $start -TokenWorks
 
 | 模式 | 判断依据 |
 | --- | --- |
-| `Check` | 检查安装、版本、归档或已有副本，并运行 17 项离线测试。不会请求模型。 |
+| `Check` | 检查安装、版本、归档或已有副本，并运行 20 项离线测试。不会请求模型。 |
 | `List` | 联网完成 ACP 握手和新建会话，打印当前账号的校方模型与默认项。此时还没有验证推理。 |
 | `Test` | 从本次目录选择默认项，显式设定模型后发送一条只要求回复 `OK` 的消息。应看到 `模型回复 OK · end_turn`、`会话已关闭` 且命令正常退出。需要少量学校额度。 |
 
-通过后可在同一终端启动交互式文本对话。输入模型序号或回车选默认项，逐行提问，输入 `/exit` 退出。
+通过后可在同一终端启动交互式文本对话。输入模型序号或回车选默认项，逐行提问。在选模或提问时都可输入 `/exit` 退出。若标准输入在等待时结束（EOF），客户端会丢弃未提交的末行并关闭会话。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $start -TokenWorksDir $tw -Mode Chat

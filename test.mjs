@@ -6,9 +6,10 @@ import { once } from 'node:events'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { chooseModel, directoryAccess, isolateText, provider, settings } from './bridge.mjs'
 import { patches } from './launch.mjs'
-import { closeChild, schoolOptions, textEnvironment, withDeadline } from './check.mjs'
+import { chatInput, closeChild, schoolOptions, textEnvironment, withDeadline } from './check.mjs'
 import { archiveIndex, verifyRuntime } from './runtime.mjs'
 
 const snapshot = { provider, ready: true, models: [{ id: 'a' }, { id: 'deepseek-flash-example' }] }
@@ -190,6 +191,41 @@ test('text checks use an empty home and exclude inherited providers and hooks', 
   assert.equal(env.NODE_OPTIONS, undefined)
   assert.equal(env.PRIVATE_PROVIDER, undefined)
   assert.ok(!env.PATH.split(';').includes('other'))
+})
+
+test('EOF while choosing a model cancels the pending question', async t => {
+  const stdin = new PassThrough()
+  const input = chatInput(stdin, new PassThrough())
+  t.after(() => input.close())
+  const pending = input.question('model')
+  stdin.end()
+  assert.equal(await withDeadline(pending, 1000), '/exit')
+})
+
+test('EOF at the chat prompt discards unfinished text and ends the session', async t => {
+  const stdin = new PassThrough()
+  const input = chatInput(stdin, new PassThrough())
+  t.after(() => input.close())
+  const pick = input.question('model')
+  stdin.write(' 2\r\n')
+  assert.equal(await withDeadline(pick, 1000), '2')
+  const pending = input.question('message')
+  stdin.end('unfinished text')
+  assert.equal(await withDeadline(pending, 1000), '/exit')
+})
+
+test('blank selection, normal messages and closure between questions stay distinct', async t => {
+  const stdin = new PassThrough()
+  const input = chatInput(stdin, new PassThrough())
+  t.after(() => input.close())
+  for (const line of ['', 'hello', 'world']) {
+    const pending = input.question('input')
+    stdin.write(line + '\n')
+    assert.equal(await withDeadline(pending, 1000), line)
+  }
+  stdin.end()
+  await once(stdin, 'end')
+  assert.equal(await withDeadline(input.question('next'), 1000), '/exit')
 })
 
 test('stdin EOF closes a responsive child without forcing it', async () => {
