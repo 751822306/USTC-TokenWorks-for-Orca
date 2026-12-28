@@ -4,10 +4,11 @@ import { createRequire } from 'node:module'
 import { readFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { runtimeDir } from './runtime.mjs'
+import { releaseFor } from './runtime.mjs'
 
 const state = process.env.USTC_ORCA_STATE
-const app = state && isAbsolute(state) ? join(state, runtimeDir, 'dsh') : undefined
+const app = state && isAbsolute(state)
+  ? join(state, releaseFor(process.env.USTC_ORCA_BUILD).runtimeDir, 'dsh') : undefined
 export const load = spec => {
   if (!app) throw Error('USTC_STATE')
   return import(pathToFileURL(createRequire(join(app, 'package.json')).resolve(spec)))
@@ -57,6 +58,17 @@ export async function mountStore(scope) {
   const service = scope.get('credentials')
   if (!service) throw Error('USTC_STORE')
   return service
+}
+
+// The bundled OIDC client can try to save a renewed session or clear an
+// invalid one. Give the bootstrapper a specific, non-sensitive failure code
+// instead of a missing-method TypeError. Neither operation reaches the store.
+export function readOnlyCredentials(store) {
+  const deny = () => {
+    const code = 'USTC_LOGIN_READONLY'
+    throw Object.assign(Error(code), { code })
+  }
+  return { resolve: store.resolve.bind(store), set: deny, unset: deny }
 }
 
 export function directoryAccess(accounts, school) {
@@ -117,7 +129,7 @@ export async function apply(ctx) {
   const store = await mountStore(ctx.isolate('credentials'))
   const login = ctx.isolate('credentials').isolate('oidcAccounts')
   await login.plugin(scope => {
-    scope.provide('credentials', { resolve: store.resolve.bind(store) })
+    scope.provide('credentials', readOnlyCredentials(store))
   })
   await login.plugin((await load('@eduwork/dsh-oidc')).default, oidc)
   const accounts = login.get('oidcAccounts')
@@ -134,6 +146,7 @@ export async function apply(ctx) {
   const directory = campus.get('tokenworksBootstrap')
   if (!directory) throw Error('USTC_BOOTSTRAP')
   await directory.refresher.refresh()
+  if (directory.refresher.lastFailure?.includes('USTC_LOGIN_READONLY')) throw Error('USTC_LOGIN_READONLY')
   const model = chooseModel(directory.snapshot(), await ctx.llm.listModels(provider))
   await ctx.llm.resolveCallConfig({ provider, model })
   ctx.provide('ustcReady', { model })

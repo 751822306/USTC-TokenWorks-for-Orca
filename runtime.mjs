@@ -1,18 +1,33 @@
 // Node cannot import the DSH packages inside Electron's app.asar directly.
-// Only parse the exact archive from the university-signed 0.3.3.1106 x64
-// installer. Never load scripts from a separately expanded resources/app.
+// Only parse the archive paired with the verified Windows x64 executable.
+// Never load scripts from a separately expanded resources/app.
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
   renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { readFile } from 'node:fs/promises'
 
-const digest = 'cdf8ccbca17ad2c89383b32f01af67a35710fe17346a2271efb3e4acad02e694'
+const releases = new Map([
+  ['0.3.3.1106', {
+    digest: 'cdf8ccbca17ad2c89383b32f01af67a35710fe17346a2271efb3e4acad02e694',
+    dsh: '0.3.0-rc.3'
+  }],
+  ['0.3.4.1210', {
+    digest: 'b9fe26e1a74ded2c162c68ad8af9f9d54ae4d530d87678c09dd8e434aebc355c',
+    dsh: '0.3.0-rc.5'
+  }]
+])
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
-export const runtimeDir = 'dsh-' + digest.slice(0, 16)
 
-export function archiveIndex(bytes) {
-  if (hash(bytes) !== digest) throw Error('USTC_ARCHIVE')
+export function releaseFor(build) {
+  const release = releases.get(build)
+  if (!release) throw Error('USTC_BUILD')
+  return { ...release, runtimeDir: 'dsh-' + release.digest.slice(0, 16) }
+}
+
+export function archiveIndex(bytes, build) {
+  const release = releaseFor(build)
+  if (hash(bytes) !== release.digest) throw Error('USTC_ARCHIVE')
   const header = JSON.parse(bytes.toString('utf8', 16, 16 + bytes.readUInt32LE(12)))
   const offset = 8 + bytes.readUInt32LE(4)
   const entries = new Map()
@@ -35,6 +50,7 @@ export function archiveIndex(bytes) {
   }
   visit(header.files.dsh, 'dsh')
   visit(header.files['package.json'], 'package.json')
+  if (JSON.parse(entries.get('dsh/package.json').data).version !== release.dsh) throw Error('USTC_ARCHIVE')
   return entries
 }
 
@@ -67,9 +83,10 @@ export async function verifyRuntime(root, entries) {
   }))
 }
 
-export async function prepare(resources, state, checkOnly) {
+export async function prepare(resources, state, checkOnly, build) {
+  const { runtimeDir } = releaseFor(build)
   const file = join(resources, 'app.asar')
-  const entries = archiveIndex(readFileSync(existsSync(file) ? file : file + '.bak'))
+  const entries = archiveIndex(readFileSync(existsSync(file) ? file : file + '.bak'), build)
   const root = join(state, runtimeDir)
   if (existsSync(root)) return verifyRuntime(root, entries)
   if (checkOnly) {
@@ -98,7 +115,10 @@ export async function prepare(resources, state, checkOnly) {
 
 if (import.meta.main) {
   try {
-    await prepare(join(process.execPath, '../../../../../..'), process.env.USTC_ORCA_STATE, process.argv[2] === 'check')
+    const build = process.env.USTC_ORCA_BUILD
+    const check = process.argv[2] === 'check'
+    await prepare(join(process.execPath, '../../../../../..'), process.env.USTC_ORCA_STATE, check, build)
+    if (check) console.log('Verified DSH ' + releaseFor(build).dsh)
   } catch (error) {
     console.error(error.message === 'USTC_CACHE' ? 'USTC_CACHE' : 'USTC_ARCHIVE')
     process.exitCode = 1

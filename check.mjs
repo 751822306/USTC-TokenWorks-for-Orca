@@ -16,7 +16,7 @@ export function textEnvironment(home, env = process.env) {
     PATH: [join(import.meta.dirname, 'bin'), system, env.SystemRoot].join(';'), PATHEXT: '.EXE;.CMD',
     HOME: home, USERPROFILE: home, LOCALAPPDATA: home, TMP: home, TEMP: home,
     APPDATA: env.APPDATA, USTC_ORCA_NODE: process.execPath, USTC_ORCA_PROBE: '1',
-    USTC_ORCA_STATE: env.USTC_ORCA_STATE, DSH_HOME: env.USTC_ORCA_STATE
+    USTC_ORCA_BUILD: env.USTC_ORCA_BUILD, USTC_ORCA_STATE: env.USTC_ORCA_STATE, DSH_HOME: env.USTC_ORCA_STATE
   }
 }
 
@@ -109,7 +109,9 @@ async function connect(mode, dir) {
   child.stdin.on('error', () => { /* an exited server can close its pipe first */ })
   let diagnostic = ''
   child.stderr.on('data', data => {
-    diagnostic = String(data).match(/\bUSTC_[A-Z_]+\b/)?.[0] ?? diagnostic
+    if (diagnostic !== 'USTC_LOGIN_READONLY') {
+      diagnostic = String(data).match(/\bUSTC_[A-Z_]+\b/)?.[0] ?? diagnostic
+    }
   })
   const stream = ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout))
   let answer = ''

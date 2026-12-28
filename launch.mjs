@@ -11,9 +11,16 @@ export function patches(args) {
     if (args[i] !== '--patch' || !args[i + 1] || args[i + 1].startsWith('-')) {
       throw Error('USTC_ARGUMENTS')
     }
-    files.push(resolve(args[i + 1]))
+    // Orca can also export accounts from DSH Desktop. Only the campus
+    // deployment should register model providers in this profile.
+    const path = resolve(args[i + 1])
+    if (basename(path).toLowerCase() !== 'desktop-providers.patch.json') files.push(path)
   }
   return files
+}
+
+export function permissionMode(probe, inherited) {
+  return probe || inherited === 'read-only' ? 'read-only' : 'workspace-write'
 }
 
 function overlay(state, probe) {
@@ -76,7 +83,7 @@ async function main(args) {
     }
   })
   process.env.DSH_HOME = run
-  process.env.DSH_PERMISSION_MODE = probe ? 'read-only' : 'workspace-write'
+  process.env.DSH_PERMISSION_MODE = permissionMode(probe, process.env.DSH_PERMISSION_MODE)
   const check = spawnSync(process.execPath, [
     '--permission', '--allow-fs-read=*', fileURLToPath(import.meta.url), '--check-store'
   ], { stdio: 'ignore', timeout: 12000, windowsHide: true })

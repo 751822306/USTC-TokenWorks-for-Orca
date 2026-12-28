@@ -7,10 +7,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { chooseModel, directoryAccess, isolateText, provider, settings } from './bridge.mjs'
-import { patches } from './launch.mjs'
+import { chooseModel, directoryAccess, isolateText, provider, readOnlyCredentials, settings } from './bridge.mjs'
+import { patches, permissionMode } from './launch.mjs'
 import { chatInput, closeChild, schoolOptions, textEnvironment, withDeadline } from './check.mjs'
-import { archiveIndex, verifyRuntime } from './runtime.mjs'
+import { archiveIndex, releaseFor, verifyRuntime } from './runtime.mjs'
 
 const snapshot = { provider, ready: true, models: [{ id: 'a' }, { id: 'deepseek-flash-example' }] }
 const catalog = snapshot.models.map(({ id }) => ({ id, provider }))
@@ -49,6 +49,17 @@ test('reject duplicate plugins, non-campus origins and insecure deployment flags
   }
 })
 
+test('refuse session replacement and removal without reaching the desktop store', () => {
+  const store = { resolve() { return this === store }, set: assert.fail, unset: assert.fail }
+  const access = readOnlyCredentials(store)
+  assert.equal(access.resolve(), true)
+  for (const method of ['set', 'unset']) {
+    assert.throws(() => access[method]('private', 'synthetic'), {
+      code: 'USTC_LOGIN_READONLY', message: 'USTC_LOGIN_READONLY'
+    })
+  }
+})
+
 test('only the matching bootstrap GET reaches the official account plugin', () => {
   let called = 0
   const access = directoryAccess({ authorizedFetch: () => called++ }, school)
@@ -71,6 +82,19 @@ test('preserve ordered Orca patches and reject non-ACP invocations', () => {
   }
 })
 
+test('keep probes and inherited read-only sessions read-only', () => {
+  assert.equal(permissionMode(false, 'read-only'), 'read-only')
+  assert.equal(permissionMode(false, undefined), 'workspace-write')
+  assert.equal(permissionMode(true, 'workspace-write'), 'read-only')
+  assert.equal(permissionMode(true, undefined), 'read-only')
+})
+
+test('exclude desktop providers without dropping Orca instructions or persistence', () => {
+  const files = ['session-persistence.patch.json', join('dir', 'Desktop-Providers.patch.json'), 'orca-instructions.patch.json']
+  assert.deepEqual(patches(['--profile', 'acp', ...files.flatMap(file => ['--patch', file])]),
+    [resolve(files[0]), resolve(files[2])])
+})
+
 test('require a real ACP model selection and preserve the wire value', () => {
   const value = JSON.stringify([provider, 'a'])
   const model = { id: 'model', currentValue: value, options: [{ options: [{ value }] }] }
@@ -86,8 +110,26 @@ test('drop a retired default and preserve directory order across a model refresh
   assert.throws(() => chooseModel(snapshot, next), /USTC_NO_MODEL/)
 })
 
-test('reject an unknown archive before parsing its header', () => {
-  assert.throws(() => archiveIndex(Buffer.from('synthetic')), /USTC_ARCHIVE/)
+test('keep the original cache and select a separate signed release for rc.5', () => {
+  const old = releaseFor('0.3.3.1106')
+  const current = releaseFor('0.3.4.1210')
+  assert.equal(old.runtimeDir, 'dsh-cdf8ccbca17ad2c8')
+  assert.equal(old.dsh, '0.3.0-rc.3')
+  assert.equal(current.runtimeDir, 'dsh-b9fe26e1a74ded2c')
+  assert.equal(current.dsh, '0.3.0-rc.5')
+  assert.notEqual(current.digest, old.digest)
+})
+
+test('reject absent, partial, unknown and mixed build numbers before selecting a cache', () => {
+  for (const id of [undefined, '', '0.3.4', '0.3.4.1106', '0.3.3.1210', '0.3.4.1211', 'constructor']) {
+    assert.throws(() => releaseFor(id), /USTC_BUILD/)
+  }
+})
+
+test('reject an unknown archive before parsing its header for either build', () => {
+  for (const id of ['0.3.3.1106', '0.3.4.1210']) {
+    assert.throws(() => archiveIndex(Buffer.from('synthetic'), id), /USTC_ARCHIVE/)
+  }
 })
 
 test('reject changed, missing and additional files in an existing runtime', async t => {
@@ -182,12 +224,16 @@ test('a silent ACP request times out even with no transport response', async () 
 test('text checks use an empty home and exclude inherited providers and hooks', () => {
   const env = textEnvironment('empty', {
     SystemRoot: 'system', PATH: 'other', USERPROFILE: 'private', APPDATA: 'login',
-    NODE_OPTIONS: 'hook', DSH_HOME: 'history', USTC_ORCA_STATE: 'state', PRIVATE_PROVIDER: 'test'
+    NODE_OPTIONS: 'hook', DSH_HOME: 'history', USTC_ORCA_STATE: 'state', USTC_ORCA_BUILD: '0.3.4.1210',
+    EDUWORK_OIDC_PROFILE: 'other', DSH_OIDC_ENTERPRISE_PROFILE: 'other', PRIVATE_PROVIDER: 'test'
   })
   assert.equal(env.HOME, 'empty')
   assert.equal(env.USERPROFILE, 'empty')
   assert.equal(env.APPDATA, 'login')
   assert.equal(env.DSH_HOME, 'state')
+  assert.equal(env.USTC_ORCA_BUILD, '0.3.4.1210')
+  assert.equal(env.EDUWORK_OIDC_PROFILE, undefined)
+  assert.equal(env.DSH_OIDC_ENTERPRISE_PROFILE, undefined)
   assert.equal(env.NODE_OPTIONS, undefined)
   assert.equal(env.PRIVATE_PROVIDER, undefined)
   assert.ok(!env.PATH.split(';').includes('other'))
