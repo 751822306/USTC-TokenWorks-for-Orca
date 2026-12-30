@@ -68,6 +68,37 @@ export function schoolOptions(config) {
   return { choices, index }
 }
 
+// Stderr can contain arbitrary plugin output. Keep only known codes, including
+// when the transport splits a code or combines it with a later startup error.
+const diagnostics = [
+  'ARCHIVE', 'ARGUMENTS', 'BOOTSTRAP', 'BUILD', 'BUNDLE', 'CACHE', 'DIRECTORY',
+  'LOGIN_CLEAR', 'LOGIN_REFRESH', 'LOGIN_SAVE', 'NO_MODEL', 'OIDC', 'PERMISSION',
+  'POLICY', 'PROBE', 'PROFILE', 'ROUTE', 'STARTUP', 'STATE', 'STORE'
+].map(name => 'USTC_' + name)
+
+export function startupDiagnostic() {
+  let prefix = ''
+  let code = ''
+  return {
+    write(chunk) {
+      if (code.startsWith('USTC_LOGIN_')) return
+      const words = (prefix + String(chunk)).split(/\W+/)
+      const last = words.pop()
+      // A sentinel keeps an unrelated partial word from creating a boundary.
+      prefix = diagnostics.some(item => item.startsWith(last)) ? last : '_'
+      for (const word of words) {
+        if (!diagnostics.includes(word)) continue
+        code = word
+        if (code.startsWith('USTC_LOGIN_')) break
+      }
+    },
+    result() {
+      if (!code.startsWith('USTC_LOGIN_') && diagnostics.includes(prefix)) return prefix
+      return code
+    }
+  }
+}
+
 // readline can close on EOF without settling a pending question. Cancel it
 // so the client still reaches session/close and releases the server process.
 export function chatInput(input, output) {
@@ -107,12 +138,8 @@ async function connect(mode, dir) {
   })
   const finished = once(child, 'close').catch(() => [1])
   child.stdin.on('error', () => { /* an exited server can close its pipe first */ })
-  let diagnostic = ''
-  child.stderr.on('data', data => {
-    if (diagnostic !== 'USTC_LOGIN_READONLY') {
-      diagnostic = String(data).match(/\bUSTC_[A-Z_]+\b/)?.[0] ?? diagnostic
-    }
-  })
+  const diagnostic = startupDiagnostic()
+  child.stderr.on('data', diagnostic.write)
   const stream = ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout))
   let answer = ''
   let tool = false
@@ -173,8 +200,8 @@ async function connect(mode, dir) {
     await withDeadline(client.closeSession({ sessionId }))
     console.log('会话已关闭')
   } catch (error) {
-    if (error.message === 'USTC_TIMEOUT') diagnostic = 'USTC_TIMEOUT'
-    console.error('ACP 失败', stage, diagnostic, '请检查登录、校园网和模型可用性。')
+    const code = error.message === 'USTC_TIMEOUT' ? 'USTC_TIMEOUT' : diagnostic.result()
+    console.error('ACP 失败', stage, code, '请检查登录、校园网和模型可用性。')
     process.exitCode = 1
   } finally {
     input?.close()

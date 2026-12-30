@@ -60,23 +60,42 @@ export async function mountStore(scope) {
   return service
 }
 
-// The bundled OIDC client can try to save a renewed session or clear an
-// invalid one. Give the bootstrapper a specific, non-sensitive failure code
-// instead of a missing-method TypeError. Neither operation reaches the store.
-export function readOnlyCredentials(store) {
-  const deny = () => {
-    const code = 'USTC_LOGIN_READONLY'
-    throw Object.assign(Error(code), { code })
+// The two pinned OIDC backends call refresh() before posting a renewal, both
+// for early expiry and after a 401. Refusing a later store write alone could
+// leave the official desktop with a rotated session it never received.
+export function readOnlyLogin(store, school) {
+  let failure
+  const deny = code => () => {
+    failure ??= Object.assign(Error(code), { code })
+    throw failure
   }
-  return { resolve: store.resolve.bind(store), set: deny, unset: deny }
-}
-
-export function directoryAccess(accounts, school) {
   return {
-    authorizedFetch(profile, endpoint, init) {
-      if (profile !== school.profileId || endpoint !== school.bootstrapUrl ||
-          (init?.method ?? 'GET') !== 'GET' || init?.body != null) throw Error('USTC_ROUTE')
-      return accounts.authorizedFetch(profile, endpoint, init)
+    credentials: {
+      resolve: store.resolve.bind(store),
+      set: deny('USTC_LOGIN_SAVE'),
+      unset: deny('USTC_LOGIN_CLEAR')
+    },
+    directoryAccess(accounts) {
+      const backend = accounts?.backend
+      if (typeof accounts?.authorizedFetch !== 'function' || typeof backend?.refresh !== 'function') {
+        throw Error('USTC_OIDC')
+      }
+      // Only this launch's isolated instance. Keep the official authorization
+      // checks and never change the plugin prototype or the desktop process.
+      Object.defineProperty(backend, 'refresh', { value: deny('USTC_LOGIN_REFRESH') })
+      return {
+        authorizedFetch(profile, endpoint, init) {
+          if (failure) throw failure
+          if (profile !== school.profileId || endpoint !== school.bootstrapUrl ||
+              (init?.method ?? 'GET') !== 'GET' || init?.body != null) throw Error('USTC_ROUTE')
+          return accounts.authorizedFetch(profile, endpoint, init)
+        }
+      }
+    },
+    // The bootstrapper absorbs errors and can schedule a retry. Only trust
+    // refusals observed here, never error strings supplied by a remote host.
+    check() {
+      if (failure) throw failure
     }
   }
 }
@@ -127,18 +146,18 @@ export async function apply(ctx) {
   // Keep the desktop store separate from the ACP profile. The official OIDC
   // plugin receives only its resolution capability, never a write interface.
   const store = await mountStore(ctx.isolate('credentials'))
+  const guard = readOnlyLogin(store, school)
   const login = ctx.isolate('credentials').isolate('oidcAccounts')
   await login.plugin(scope => {
-    scope.provide('credentials', readOnlyCredentials(store))
+    scope.provide('credentials', guard.credentials)
   })
   await login.plugin((await load('@eduwork/dsh-oidc')).default, oidc)
-  const accounts = login.get('oidcAccounts')
-  if (!accounts) throw Error('USTC_OIDC')
+  const access = guard.directoryAccess(login.get('oidcAccounts'))
 
   // Do not grant the directory plugin account management or logout on a 401.
   const campus = login.isolate('oidcAccounts')
   await campus.plugin(scope => {
-    scope.provide('oidcAccounts', directoryAccess(accounts, school))
+    scope.provide('oidcAccounts', access)
   })
   await campus.plugin(await load('@ustc/tokenworks-bootstrap'), {
     ...school, reportUrl: '', usageUrl: '', quotaResetUrl: '', failureUrl: ''
@@ -146,7 +165,7 @@ export async function apply(ctx) {
   const directory = campus.get('tokenworksBootstrap')
   if (!directory) throw Error('USTC_BOOTSTRAP')
   await directory.refresher.refresh()
-  if (directory.refresher.lastFailure?.includes('USTC_LOGIN_READONLY')) throw Error('USTC_LOGIN_READONLY')
+  guard.check()
   const model = chooseModel(directory.snapshot(), await ctx.llm.listModels(provider))
   await ctx.llm.resolveCallConfig({ provider, model })
   ctx.provide('ustcReady', { model })

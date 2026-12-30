@@ -7,9 +7,9 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { chooseModel, directoryAccess, isolateText, provider, readOnlyCredentials, settings } from './bridge.mjs'
+import { chooseModel, isolateText, provider, readOnlyLogin, settings } from './bridge.mjs'
 import { patches, permissionMode } from './launch.mjs'
-import { chatInput, closeChild, schoolOptions, textEnvironment, withDeadline } from './check.mjs'
+import { chatInput, closeChild, schoolOptions, startupDiagnostic, textEnvironment, withDeadline } from './check.mjs'
 import { archiveIndex, releaseFor, verifyRuntime } from './runtime.mjs'
 
 const snapshot = { provider, ready: true, models: [{ id: 'a' }, { id: 'deepseek-flash-example' }] }
@@ -51,18 +51,18 @@ test('reject duplicate plugins, non-campus origins and insecure deployment flags
 
 test('refuse session replacement and removal without reaching the desktop store', () => {
   const store = { resolve() { return this === store }, set: assert.fail, unset: assert.fail }
-  const access = readOnlyCredentials(store)
-  assert.equal(access.resolve(), true)
-  for (const method of ['set', 'unset']) {
-    assert.throws(() => access[method]('private', 'synthetic'), {
-      code: 'USTC_LOGIN_READONLY', message: 'USTC_LOGIN_READONLY'
-    })
+  for (const [method, code] of [['set', 'USTC_LOGIN_SAVE'], ['unset', 'USTC_LOGIN_CLEAR']]) {
+    const guard = readOnlyLogin(store, school)
+    assert.equal(guard.credentials.resolve(), true)
+    assert.throws(() => guard.credentials[method]('example', 'synthetic'), { code, message: code })
+    assert.throws(guard.check, { code })
   }
 })
 
 test('only the matching bootstrap GET reaches the official account plugin', () => {
   let called = 0
-  const access = directoryAccess({ authorizedFetch: () => called++ }, school)
+  const guard = readOnlyLogin({ resolve: assert.fail }, school)
+  const access = guard.directoryAccess({ backend: { refresh: assert.fail }, authorizedFetch: () => called++ })
   const { profileId, bootstrapUrl } = school
   access.authorizedFetch(profileId, bootstrapUrl)
   assert.throws(() => access.authorizedFetch('other', bootstrapUrl))
@@ -71,6 +71,76 @@ test('only the matching bootstrap GET reaches the official account plugin', () =
   assert.throws(() => access.authorizedFetch(profileId, bootstrapUrl, { body: 'data' }))
   assert.equal(called, 1)
   assert.equal(access.logout, undefined)
+  guard.check()
+})
+
+test('refuse an unknown OIDC backend before granting directory access', () => {
+  const guard = readOnlyLogin({ resolve: assert.fail }, school)
+  for (const accounts of [null, {}, { authorizedFetch: assert.fail }, { backend: {}, authorizedFetch: assert.fail }]) {
+    assert.throws(() => guard.directoryAccess(accounts), /USTC_OIDC/)
+  }
+})
+
+// Synthetic backend mirrors the renewal points of the pinned OIDC clients.
+// No desktop store, issued tokens or network calls are needed.
+function loginScenario(early, status) {
+  const calls = []
+  class Backend {
+    refresh() { calls.push('POST') }
+    async authorizedFetch() {
+      if (early) await this.refresh()
+      calls.push('GET')
+      if (status === 401) await this.refresh()
+      return status
+    }
+  }
+  const backend = new Backend()
+  const guard = readOnlyLogin({ resolve: assert.fail }, school)
+  const access = guard.directoryAccess({ backend, authorizedFetch: backend.authorizedFetch.bind(backend) })
+  const get = () => access.authorizedFetch(school.profileId, school.bootstrapUrl)
+  return { get, calls, guard, other: new Backend() }
+}
+
+test('valid login keeps the authorized GET and preserves other OIDC instances', async () => {
+  const { get, calls, guard, other } = loginScenario(false, 200)
+  assert.equal(await get(), 200)
+  assert.deepEqual(calls, ['GET'])
+  guard.check()
+  other.refresh()
+  assert.deepEqual(calls, ['GET', 'POST'])
+})
+
+for (const [reason, early, status, expected] of [
+  ['early renewal', true, 200, []], ['401 recovery', false, 401, ['GET']]
+]) {
+  test('block ' + reason + ' before POST and prevent retries after a refusal', async () => {
+    const { get, calls, guard } = loginScenario(early, status)
+    await assert.rejects(get(), { code: 'USTC_LOGIN_REFRESH' })
+    assert.throws(guard.check, /USTC_LOGIN_REFRESH/)
+    assert.throws(get, /USTC_LOGIN_REFRESH/)
+    assert.deepEqual(calls, expected)
+  })
+}
+
+test('report a split login denial even alongside secondary startup errors', () => {
+  for (const code of ['USTC_LOGIN_CLEAR', 'USTC_LOGIN_REFRESH', 'USTC_LOGIN_SAVE']) {
+    for (let i = 0; i <= code.length; i++) {
+      const log = startupDiagnostic()
+      log.write('USTC_DIRECTORY ' + code.slice(0, i))
+      log.write(code.slice(i) + ' USTC_STARTUP')
+      assert.equal(log.result(), code)
+    }
+  }
+})
+
+test('discard unknown stderr codes and never return raw diagnostic text', () => {
+  const log = startupDiagnostic()
+  log.write('synthetic USTC_UNKNOWN USTC_LOGIN_SAV')
+  log.write('E_EXTRA')
+  log.write('USTC_LOGIN_REFRESH ')
+  assert.equal(log.result(), '')
+  log.write(' USTC_STORE')
+  assert.equal(log.result(), 'USTC_STORE')
 })
 
 test('preserve ordered Orca patches and reject non-ACP invocations', () => {
