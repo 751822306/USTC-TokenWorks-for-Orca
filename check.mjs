@@ -141,28 +141,50 @@ async function connect(mode, dir) {
   const diagnostic = startupDiagnostic()
   child.stderr.on('data', diagnostic.write)
   const stream = ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout))
-  let answer = ''
-  let tool = false
+  const reply = { answer: '', tool: false }
   const client = new ClientSideConnection(() => ({
     async requestPermission() {
-      tool = true
+      reply.tool = true
       return { outcome: { outcome: 'cancelled' } }
     },
     async sessionUpdate({ update }) {
-      if (update.sessionUpdate.startsWith('tool_')) tool = true
+      if (update.sessionUpdate.startsWith('tool_')) reply.tool = true
       if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
-        answer += update.content.text
+        reply.answer += update.content.text
       }
     }
   }), stream)
 
+  function report(stage, error) {
+    const code = error?.message === 'USTC_TIMEOUT' ? 'USTC_TIMEOUT' : diagnostic.result()
+    console.error('ACP 失败', stage, code, '请按 README 排查对应阶段。')
+    process.exitCode = 1
+  }
+  try {
+    await runSession(client, { mode, cwd, reply, report })
+  } finally {
+    try {
+      const [code] = await closeChild(child, finished)
+      if (code !== 0) process.exitCode = 1
+    } catch {
+      console.error('USTC_SHUTDOWN · 退出超时，请检查本次进程和临时目录。')
+      process.exitCode = 1
+    }
+  }
+}
+
+export async function runSession(client, { mode, cwd, reply, report, closeGrace = 5000 }) {
   let stage = 'initialize'
-  let input
+  let input, session
   try {
     const hello = await withDeadline(client.initialize({ protocolVersion: 1, clientCapabilities: {} }))
     if (hello.protocolVersion !== 1) throw Error('protocol')
+    if (!hello.agentCapabilities?.sessionCapabilities?.close) {
+      stage = 'initialize (缺少 session/close)'
+      throw Error('unsupported close')
+    }
     stage = 'session/new'
-    const session = await withDeadline(client.newSession({ cwd, mcpServers: [] }))
+    session = await withDeadline(client.newSession({ cwd, mcpServers: [] }))
     const { sessionId } = session
     const { choices, index } = schoolOptions(session.configOptions)
     console.log('ACP v1 · ' + provider + ' · ' + choices.length + ' 个模型')
@@ -173,20 +195,25 @@ async function connect(mode, dir) {
     const pick = input ? await input.question('模型序号（回车使用默认）> ') : ''
     if (mode !== 'list' && pick !== '/exit') {
       const choice = pick ? choices[Number(pick) - 1] : choices[index]
-      if (!choice) throw Error('invalid choice')
+      if (!choice) {
+        stage = '模型序号无效'
+        throw Error('invalid choice')
+      }
       stage = 'session/set_config_option'
       const selection = await withDeadline(client.setSessionConfigOption({ sessionId, configId: 'model', value: choice.value }))
       const active = selection.configOptions.find(row => row.id === 'model')
       if (active?.currentValue !== choice.value) throw Error('selection')
+      if (mode === 'test') console.log('已选模型', choice.label)
       for (;;) {
         const text = input ? await input.question('你（/exit 退出）> ')
           : 'Do not use any tools. Reply with exactly the uppercase word OK.'
         if (text === '/exit') break
         if (!text) continue
         stage = 'session/prompt'
-        answer = ''
-        tool = false
+        reply.answer = ''
+        reply.tool = false
         const result = await withDeadline(client.prompt({ sessionId, prompt: [{ type: 'text', text }] }))
+        const { answer, tool } = reply
         if (tool || result.stopReason !== 'end_turn' || !answer.trim()) throw Error('incomplete')
         if (!input) {
           if (answer.trim() !== 'OK') throw Error('unexpected response')
@@ -197,20 +224,21 @@ async function connect(mode, dir) {
       }
     }
     stage = 'session/close'
-    await withDeadline(client.closeSession({ sessionId }))
-    console.log('会话已关闭')
   } catch (error) {
-    const code = error.message === 'USTC_TIMEOUT' ? 'USTC_TIMEOUT' : diagnostic.result()
-    console.error('ACP 失败', stage, code, '请检查登录、校园网和模型可用性。')
-    process.exitCode = 1
+    report(stage, error)
   } finally {
     input?.close()
-    try {
-      const [code] = await closeChild(child, finished)
-      if (code !== 0) process.exitCode = 1
-    } catch {
-      console.error('USTC_SHUTDOWN · 退出超时，请检查本次进程和临时目录。')
-      process.exitCode = 1
+    // ACP close cancels ongoing work. After an error, keep the extra wait
+    // short and retain the original failure even if the transport is stuck.
+    if (session) {
+      try {
+        await withDeadline(client.closeSession({ sessionId: session.sessionId }),
+          stage === 'session/close' ? undefined : closeGrace)
+        console.log('会话已关闭')
+      } catch (error) {
+        if (error?.code === -32002) console.log('会话已关闭（服务端已无此会话）')
+        else report('session/close', error)
+      }
     }
   }
 }

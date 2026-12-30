@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { chooseModel, isolateText, provider, readOnlyLogin, settings } from './bridge.mjs'
 import { patches, permissionMode } from './launch.mjs'
-import { chatInput, closeChild, schoolOptions, startupDiagnostic, textEnvironment, withDeadline } from './check.mjs'
+import { chatInput, closeChild, runSession, schoolOptions, startupDiagnostic, textEnvironment, withDeadline } from './check.mjs'
 import { archiveIndex, releaseFor, verifyRuntime } from './runtime.mjs'
 
 const snapshot = { provider, ready: true, models: [{ id: 'a' }, { id: 'deepseek-flash-example' }] }
@@ -290,6 +290,98 @@ test('a silent ACP request times out even with no transport response', async () 
   await assert.rejects(withDeadline(new Promise(() => {}), 30), /USTC_TIMEOUT/)
   assert.equal(await withDeadline(Promise.resolve('done')), 'done')
 })
+
+function sessionCase(t) {
+  const calls = []
+  const errors = []
+  const reply = {}
+  const value = JSON.stringify([provider, 'synthetic'])
+  const configOptions = [{ id: 'model', currentValue: value, options: [{ value }] }]
+  const sessionId = 'test-session'
+  const client = {
+    initialize: async () => ({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {} } } }),
+    newSession: async () => {
+      calls.push('new')
+      return { sessionId, configOptions }
+    },
+    setSessionConfigOption: async () => {
+      calls.push('set')
+      return { configOptions }
+    },
+    prompt: async () => {
+      calls.push('prompt')
+      reply.answer = 'OK'
+      return { stopReason: 'end_turn' }
+    },
+    closeSession: async params => { calls.push(['close', params.sessionId]) }
+  }
+  t.mock.method(console, 'log', () => {})
+  const run = () => runSession(client, {
+    mode: 'test', cwd: 'empty', reply, closeGrace: 30,
+    report: (stage, error) => errors.push([stage, error.message])
+  })
+  return { client, run, calls, errors, closed: ['close', sessionId] }
+}
+
+test('require ACP close support before opening a session', async t => {
+  const { client, run, calls, errors } = sessionCase(t)
+  client.initialize = async () => ({ protocolVersion: 1, agentCapabilities: {} })
+  await run()
+  assert.deepEqual(calls, [])
+  assert.match(errors[0][0], /initialize.*session\/close/)
+})
+
+test('a rejected session/new does not close an unrelated session', async t => {
+  const { client, run, calls, errors } = sessionCase(t)
+  client.newSession = async () => { throw Error('refused') }
+  await run()
+  assert.deepEqual(calls, [])
+  assert.deepEqual(errors, [['session/new', 'refused']])
+})
+
+test('close the session even when its initial catalog is unusable', async t => {
+  const { client, run, calls, errors, closed } = sessionCase(t)
+  const open = client.newSession
+  client.newSession = async () => ({ ...await open(), configOptions: [] })
+  await run()
+  assert.deepEqual(calls, ['new', closed])
+  assert.deepEqual(errors, [['session/new', 'invalid default']])
+})
+
+test('close without prompting when the model selection was not confirmed', async t => {
+  const { client, run, calls, errors, closed } = sessionCase(t)
+  client.setSessionConfigOption = async () => ({ configOptions: [] })
+  await run()
+  assert.deepEqual(calls, ['new', closed])
+  assert.deepEqual(errors, [['session/set_config_option', 'selection']])
+})
+
+test('bound cleanup after a prompt failure and retain both errors', async t => {
+  const { client, run, calls, errors, closed } = sessionCase(t)
+  client.prompt = async () => { throw Error('refused') }
+  const close = client.closeSession
+  client.closeSession = async params => {
+    await close(params)
+    return new Promise(() => {})
+  }
+  await withDeadline(run(), 1000)
+  assert.deepEqual(calls, ['new', 'set', closed])
+  assert.deepEqual(errors, [['session/prompt', 'refused'], ['session/close', 'USTC_TIMEOUT']])
+})
+
+for (const code of [undefined, -32002, -32603]) {
+  test('close once after end_turn, treating only an absent session as already closed (' + (code ?? 'OK') + ')', async t => {
+    const { client, run, calls, errors, closed } = sessionCase(t)
+    const close = client.closeSession
+    client.closeSession = async params => {
+      await close(params)
+      if (code) throw Object.assign(Error('close failed'), { code })
+    }
+    await run()
+    assert.deepEqual(calls, ['new', 'set', 'prompt', closed])
+    assert.deepEqual(errors, code === -32603 ? [['session/close', 'close failed']] : [])
+  })
+}
 
 test('text checks use an empty home and exclude inherited providers and hooks', () => {
   const env = textEnvironment('empty', {
