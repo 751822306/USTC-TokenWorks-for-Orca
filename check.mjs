@@ -55,17 +55,41 @@ export async function closeChild(child, finished, grace = 5000) {
 }
 
 export function schoolOptions(config) {
-  const model = config?.find(row => row.id === 'model')
-  const rows = model?.options.flatMap(item => item.options ?? [item]) ?? []
+  const models = config?.filter(row => row.id === 'model') ?? []
+  if (models.length !== 1) throw Error('invalid default')
+  const [model] = models
+  const rows = model.options.flatMap(item => item.options ?? [item])
   const choices = rows.map(({ value }) => {
     const tuple = JSON.parse(value)
     if (!Array.isArray(tuple) || tuple.length !== 2 || tuple[0] !== provider ||
         typeof tuple[1] !== 'string' || !tuple[1]) throw Error('unexpected provider')
     return { value, label: stripVTControlCharacters(tuple[1]).replace(/[\r\n]/g, '') }
   })
-  const index = choices.findIndex(row => row.value === model?.currentValue)
+  const index = choices.findIndex(row => row.value === model.currentValue)
   if (index < 0) throw Error('invalid default')
   return { choices, index }
+}
+
+// ACP returns a complete configuration on selection and on later changes.
+// A matching currentValue alone can hide a removed route or another provider.
+function confirmsModel(config, selected) {
+  try {
+    const { choices, index } = schoolOptions(config)
+    return choices[index].value === selected
+  } catch { return false }
+}
+
+export function receiveUpdate(reply, { sessionId, update }) {
+  if (!reply.sessionId || sessionId !== reply.sessionId) return
+  if (update.sessionUpdate === 'config_option_update' && reply.selected &&
+      !confirmsModel(update.configOptions, reply.selected)) {
+    // Keep the refusal even if a later notification restores the model.
+    reply.invalidSelection = true
+  }
+  if (update.sessionUpdate.startsWith('tool_')) reply.tool = true
+  if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
+    reply.answer += update.content.text
+  }
 }
 
 // Stderr can contain arbitrary plugin output. Keep only known codes, including
@@ -147,12 +171,7 @@ async function connect(mode, dir) {
       reply.tool = true
       return { outcome: { outcome: 'cancelled' } }
     },
-    async sessionUpdate({ update }) {
-      if (update.sessionUpdate.startsWith('tool_')) reply.tool = true
-      if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
-        reply.answer += update.content.text
-      }
-    }
+    async sessionUpdate(event) { receiveUpdate(reply, event) }
   }), stream)
 
   function report(stage, error) {
@@ -176,6 +195,12 @@ async function connect(mode, dir) {
 export async function runSession(client, { mode, cwd, reply, report, closeGrace = 5000 }) {
   let stage = 'initialize'
   let input, session
+  function checkUpdates() {
+    if (reply.invalidSelection) {
+      stage = 'config_option_update'
+      throw Error('selection')
+    }
+  }
   try {
     const hello = await withDeadline(client.initialize({ protocolVersion: 1, clientCapabilities: {} }))
     if (hello.protocolVersion !== 1) throw Error('protocol')
@@ -186,7 +211,9 @@ export async function runSession(client, { mode, cwd, reply, report, closeGrace 
     stage = 'session/new'
     session = await withDeadline(client.newSession({ cwd, mcpServers: [] }))
     const { sessionId } = session
+    reply.sessionId = sessionId
     const { choices, index } = schoolOptions(session.configOptions)
+    reply.selected = choices[index].value
     console.log('ACP v1 · ' + provider + ' · ' + choices.length + ' 个模型')
     if (mode !== 'test') {
       choices.forEach((row, i) => console.log(i + 1, row.label, i === index ? '(默认)' : ''))
@@ -194,25 +221,29 @@ export async function runSession(client, { mode, cwd, reply, report, closeGrace 
     if (mode === 'chat') input = chatInput(process.stdin, process.stdout)
     const pick = input ? await input.question('模型序号（回车使用默认）> ') : ''
     if (mode !== 'list' && pick !== '/exit') {
+      checkUpdates()
       const choice = pick ? choices[Number(pick) - 1] : choices[index]
       if (!choice) {
         stage = '模型序号无效'
         throw Error('invalid choice')
       }
       stage = 'session/set_config_option'
+      reply.selected = choice.value
       const selection = await withDeadline(client.setSessionConfigOption({ sessionId, configId: 'model', value: choice.value }))
-      const active = selection.configOptions.find(row => row.id === 'model')
-      if (active?.currentValue !== choice.value) throw Error('selection')
+      checkUpdates()
+      if (!confirmsModel(selection.configOptions, choice.value)) throw Error('selection')
       if (mode === 'test') console.log('已选模型', choice.label)
       for (;;) {
         const text = input ? await input.question('你（/exit 退出）> ')
           : 'Do not use any tools. Reply with exactly the uppercase word OK.'
         if (text === '/exit') break
+        checkUpdates()
         if (!text) continue
         stage = 'session/prompt'
         reply.answer = ''
         reply.tool = false
         const result = await withDeadline(client.prompt({ sessionId, prompt: [{ type: 'text', text }] }))
+        checkUpdates()
         const { answer, tool } = reply
         if (tool || result.stopReason !== 'end_turn' || !answer.trim()) throw Error('incomplete')
         if (!input) {

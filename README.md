@@ -6,7 +6,7 @@
 
 ## 先确认条件
 
-- Windows x64、Windows PowerShell 5.1 和本机 Orca。已核对 Orca 1.4.327 的原生启动逻辑，普通 Chat 仍需在本机验证。
+- Windows x64、Windows PowerShell 5.1 和本机 Orca。已核对 Orca 1.4.329 的原生启动逻辑，普通 Chat 仍需在本机验证。
 - 使用下表中的完整校方安装包。两版均随附 Node.js 24.24.0 和 ACP SDK 1.4.0，无需另装 Node.js、全局 DSH 或 npm 依赖。
 - 先在[词元工坊](https://tokenworks.ustc.edu.cn/guide/)中完成中国科大统一身份认证，等应用取得配置，确认能正常聊天。学校网关需要校园网 IP，校外请先连学校认可的 iWAN。无需填写 API Key，也不要复制登录文件。
 - 只从可信来源获取本仓库并审阅脚本。仓库、词元工坊和独立数据目录均应放在可信的本地磁盘，避免其他人写入。请使用完整的官方安装目录，不要手动解包或替换厂商文件。
@@ -36,7 +36,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $start -TokenWorks
 
 | 模式 | 判断依据 |
 | --- | --- |
-| `Check` | 检查安装、版本、归档或已有副本，并运行 39 项离线测试。不会请求模型。 |
+| `Check` | 检查安装、版本、归档或已有副本，并运行 46 项离线测试。不会请求模型。 |
 | `List` | 联网完成 ACP 握手和新建会话，打印当前账号的校方模型与默认项。此时还没有验证推理。 |
 | `Test` | 显式设定本次目录的默认项，显示 ACP 确认的模型名，再发送一条只要求回复 `OK` 的消息。应看到 `模型回复 OK · end_turn`、`会话已关闭` 且命令正常退出。需要少量学校额度。 |
 
@@ -52,11 +52,13 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File $start -TokenWorks
 
 文字模式在 DSH 调用模型前再次检查消息来源和内容类型。只允许用户输入的文字和同一校方模型在本次对话中的回复。系统提示、工具声明、工具历史和附件会被拒绝。即便消息角色是用户，只要来源标为工作目录或运行环境，也会停止请求。输入的文字会原样发往校方服务，请勿包含密码、路径或敏感材料。
 
+文字客户端按 [ACP 配置选项协议](https://agentclientprotocol.com/protocol/v1/session-config-options)核对建会、选模响应和本会话的后续配置通知。模型列表可以重新排序，但只能有一个模型选择器，所有选项都须来自 `ustc-llm`，当前值须对应所选模型且仍在列表里。若收到不符合条件的更新，客户端会阻止下一次发送。请求已发出时无法撤回，客户端会丢弃该轮答复并尝试关闭会话。
+
 ## 让 Orca 原生 Chat 使用相同的入口
 
 [Orca 原生 Chat 文档](https://orca.dev/docs/agents/native-chat)列出了 DeepSeek Harness 使用的 `dsh --profile acp`。原生启动逻辑与终端命令设置分开。仅修改终端的 Command 可能不会影响 Chat。
 
-如果曾单独部署同名 `dsh.cmd`，更新源码不会同步那份入口。先确认原生进程能找到包含续期保护的版本，再查询模型。Orca 可能为列模型创建临时会话。普通 Chat 会加载指令补丁，手动审批也可能带入工具定义和工作区上下文。要求纯文字隔离时，请使用上面的终端模式。
+如果曾单独部署同名 `dsh.cmd`，更新源码不会同步那份入口。先确认原生进程能找到包含续期前拦截、排除桌面提供方补丁的版本，再查询模型。仅禁止保存登录记录仍可能让服务端轮换凭据。Orca 可能为列模型创建临时会话。普通 Chat 会加载指令补丁，手动审批也可能带入工具定义和工作区上下文。要求纯文字隔离时，请使用上面的终端模式。
 
 1. 保存工作，完整退出 Orca，包括托盘。用独立的 Windows PowerShell 在本仓库目录运行下方命令。启动器遇到仍在运行的 Orca 会停止，不会强制退出它。
 2. 默认从当前用户的标准安装位置启动。如安装在别处，可在命令末尾追加 `-OrcaExe (Read-Host 'Orca.exe 完整路径')`，只选择可信的本机程序。
@@ -88,7 +90,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\start.ps1 -Token
 | `USTC_ARCHIVE` | 核对构建、归档、原生依赖和磁盘空间。只使用学校发布的完整安装，勿自行改写校验值。 |
 | `USTC_CACHE` | 完全退出使用该副本的进程，核对独立目录里的 `dsh-*` 副本。确认无误后将其移出该目录，再运行 `List` 重建。保留 `sessions`。 |
 | `initialize (缺少 session/close)` | 随包服务须声明支持 [ACP 会话关闭](https://agentclientprotocol.com/protocol/v1/session-setup#closing-active-sessions)。缺少该能力时，客户端在建会前停止。请核对安装包与支持表。 |
-| 模型序号无效、`session/set_config_option` | 请从本次目录选择有效序号。若服务端没有确认所选模型，客户端不会继续发送问题。 |
+| 模型序号无效、`session/set_config_option`、`config_option_update` | 核对本次目录和选模结果。若选项混入其他提供方、所选项消失或模型意外切换，先核实入口和校方目录，再新建会话。发送后才报错时，请先确认上一轮是否已执行，避免重复提交。 |
 | `USTC_TIMEOUT`、`session/close` 或 `USTC_SHUTDOWN` | 单次 ACP 操作限时 60 秒。建会后发生错误时，客户端仍尝试关闭会话，最多再等 5 秒。若关闭也失败，会单独报告并保留原错误。关闭输入后若 5 秒内未退出，文字客户端尝试结束自己启动的进程树。检查本次进程及临时目录，勿按进程名批量结束其他会话。 |
 | `USTC_LOGIN_REFRESH` | 官方组件要求续期，桥接程序在发送续期请求前已停止。请在校园网或 iWAN 中打开词元工坊，等客户端更新配置并确认能正常聊天，再运行一次 `List`。 |
 | `USTC_LOGIN_SAVE`、`USTC_LOGIN_CLEAR` | 分别表示拒绝保存或清除登录记录。旧版 `USTC_LOGIN_READONLY` 没有区分这两种操作，无法据此断定登录过期。请停止重复尝试，按官方客户端提示处理登录。不要复制登录文件或放开写权限。 |

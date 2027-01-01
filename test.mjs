@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { chooseModel, isolateText, provider, readOnlyLogin, settings } from './bridge.mjs'
 import { patches, permissionMode } from './launch.mjs'
-import { chatInput, closeChild, runSession, schoolOptions, startupDiagnostic, textEnvironment, withDeadline } from './check.mjs'
+import { chatInput, closeChild, receiveUpdate, runSession, schoolOptions, startupDiagnostic, textEnvironment, withDeadline } from './check.mjs'
 import { archiveIndex, releaseFor, verifyRuntime } from './runtime.mjs'
 
 const snapshot = { provider, ready: true, models: [{ id: 'a' }, { id: 'deepseek-flash-example' }] }
@@ -320,7 +320,10 @@ function sessionCase(t) {
     mode: 'test', cwd: 'empty', reply, closeGrace: 30,
     report: (stage, error) => errors.push([stage, error.message])
   })
-  return { client, run, calls, errors, closed: ['close', sessionId] }
+  const notify = (options, id = sessionId) => receiveUpdate(reply, {
+    sessionId: id, update: { sessionUpdate: 'config_option_update', configOptions: options }
+  })
+  return { client, run, calls, errors, closed: ['close', sessionId], model: configOptions[0], notify }
 }
 
 test('require ACP close support before opening a session', async t => {
@@ -354,6 +357,74 @@ test('close without prompting when the model selection was not confirmed', async
   await run()
   assert.deepEqual(calls, ['new', closed])
   assert.deepEqual(errors, [['session/set_config_option', 'selection']])
+})
+
+const alternate = { value: JSON.stringify([provider, 'alternate']) }
+const foreign = { value: JSON.stringify(['other', 'synthetic']) }
+
+for (const [reason, change] of [
+  ['a foreign option', model => [{ ...model, options: [...model.options, foreign] }]],
+  ['a missing selection', model => [{ ...model, options: [alternate] }]],
+  ['conflicting model fields', model => [model, { ...model, currentValue: foreign.value, options: [foreign] }]]
+]) {
+  test('refuse a matching currentValue with ' + reason + ' before prompting', async t => {
+    const { client, run, calls, errors, closed, model } = sessionCase(t)
+    client.setSessionConfigOption = async () => ({ configOptions: change(model) })
+    await run()
+    assert.deepEqual(calls, ['new', closed])
+    assert.deepEqual(errors, [['session/set_config_option', 'selection']])
+  })
+}
+
+test('accept reordered campus options and ignore changes from a different session', async t => {
+  const { client, run, calls, errors, closed, model, notify } = sessionCase(t)
+  client.setSessionConfigOption = async () => {
+    const configOptions = [{ ...model, options: [{ options: [alternate, ...model.options] }] }]
+    notify([], 'different-session')
+    notify(configOptions)
+    return { configOptions }
+  }
+  await run()
+  assert.deepEqual(calls, ['new', 'prompt', closed])
+  assert.deepEqual(errors, [])
+})
+
+test('an unsolicited model switch during selection stops the prompt even if restored', async t => {
+  const { client, run, calls, errors, closed, model, notify } = sessionCase(t)
+  client.setSessionConfigOption = async () => {
+    notify([{ ...model, currentValue: alternate.value, options: [alternate, ...model.options] }])
+    notify([model])
+    return { configOptions: [model] }
+  }
+  await run()
+  assert.deepEqual(calls, ['new', closed])
+  assert.deepEqual(errors, [['config_option_update', 'selection']])
+})
+
+test('discard a reply if the refreshed catalog includes another provider mid-turn', async t => {
+  const { client, run, calls, errors, closed, model, notify } = sessionCase(t)
+  const prompt = client.prompt
+  client.prompt = async () => {
+    const result = await prompt()
+    notify([{ ...model, options: [{ options: [...model.options, foreign] }] }])
+    return result
+  }
+  await run()
+  assert.deepEqual(calls, ['new', 'set', 'prompt', closed])
+  assert.deepEqual(errors, [['config_option_update', 'selection']])
+})
+
+test('only the active session can contribute response text or tool events', () => {
+  const reply = { sessionId: 'active', answer: '', tool: false }
+  const message = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } }
+  const tool = { sessionUpdate: 'tool_call' }
+  receiveUpdate(reply, { sessionId: 'other', update: message })
+  receiveUpdate(reply, { sessionId: 'other', update: tool })
+  receiveUpdate(reply, { sessionId: 'active', update: message })
+  assert.equal(reply.answer, 'OK')
+  assert.equal(reply.tool, false)
+  receiveUpdate(reply, { sessionId: 'active', update: tool })
+  assert.equal(reply.tool, true)
 })
 
 test('bound cleanup after a prompt failure and retain both errors', async t => {
